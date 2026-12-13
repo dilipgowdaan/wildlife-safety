@@ -1,0 +1,502 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { LogOut, RefreshCw, Shield } from 'lucide-react';
+import type {
+  ActiveView,
+  AuthUser,
+  HealthResponse,
+  SensorNode,
+  WildlifeAlert,
+} from './types/wildlife';
+import { isSupabaseBrowserConfigured, supabase } from './lib/supabase';
+import { playWildlifeAlarmChime } from './lib/audio';
+import LoginView from './components/LoginView';
+import LiveOperationsView from './components/LiveOperationsView';
+import ModelTestLabView from './components/ModelTestLabView';
+import AnalyticsLogsView from './components/AnalyticsLogsView';
+import DeploymentBlueprintView from './components/DeploymentBlueprintView';
+import TeamView from './components/TeamView';
+
+const NAV_ITEMS: Array<{
+  id: ActiveView;
+  label: string;
+}> = [
+  { id: 'operations', label: 'Live Operations' },
+  { id: 'test-lab', label: 'AI Test Lab' },
+  { id: 'analytics', label: 'Analytics & Logs' },
+  { id: 'deliverables', label: 'Firmware' },
+  { id: 'team', label: 'Team' },
+];
+
+export default function App() {
+  // Auth session token kept strictly in React memory (never localStorage/sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+
+  const [activeView, setActiveView] = useState<ActiveView>('operations');
+
+  const [nodes, setNodes] = useState<SensorNode[]>([]);
+  const [alerts, setAlerts] = useState<WildlifeAlert[]>([]);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+
+  const soundEnabledRef = useRef(soundEnabled);
+  soundEnabledRef.current = soundEnabled;
+
+  const authTokenRef = useRef(authToken);
+  authTokenRef.current = authToken;
+
+  const handleSignOut = useCallback(() => {
+    setAuthToken(null);
+    setAuthUser(null);
+    setActiveView('operations');
+  }, []);
+
+  const authHeaders = useCallback((): Record<string, string> => {
+    const token = authTokenRef.current;
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  }, []);
+
+  const fetchAllData = useCallback(async (isManualRefresh = false) => {
+    if (!authTokenRef.current) return;
+    if (isManualRefresh) setRefreshing(true);
+    try {
+      fetch('/api/health')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data) setHealth(data as HealthResponse);
+        })
+        .catch(() => {});
+
+      if (isSupabaseBrowserConfigured && supabase) {
+        const [nodesRes, alertsRes] = await Promise.all([
+          supabase.from('nodes').select('*').order('id', { ascending: true }),
+          supabase
+            .from('alerts')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(200),
+        ]);
+
+        if (!nodesRes.error && nodesRes.data) {
+          setNodes(nodesRes.data as SensorNode[]);
+        }
+        if (!alertsRes.error && alertsRes.data) {
+          setAlerts(alertsRes.data as WildlifeAlert[]);
+        }
+      } else {
+        const [nodesResp, alertsResp] = await Promise.all([
+          fetch('/api/nodes'),
+          fetch('/api/alerts'),
+        ]);
+        if (nodesResp.ok) {
+          const data = await nodesResp.json();
+          setNodes((data.nodes || []) as SensorNode[]);
+        }
+        if (alertsResp.ok) {
+          const data = await alertsResp.json();
+          setAlerts((data.alerts || []) as WildlifeAlert[]);
+        }
+      }
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, []);
+
+  // Fetch + subscribe to Realtime/SSE only after sign-in
+  useEffect(() => {
+    if (!authToken) return;
+    setLoading(true);
+    fetchAllData();
+
+    if (isSupabaseBrowserConfigured && supabase) {
+      const client = supabase;
+      const channel = client
+        .channel('wildguard-dashboard-realtime')
+        .on(
+          'postgres_changes',
+          { event: 'INSERT', schema: 'public', table: 'alerts' },
+          (payload) => {
+            const incoming = payload.new as WildlifeAlert;
+            setAlerts((prev) => {
+              if (prev.some((a) => a.id === incoming.id)) return prev;
+              return [incoming, ...prev];
+            });
+            if (incoming.status === 'ACTIVE' && soundEnabledRef.current) {
+              playWildlifeAlarmChime();
+            }
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: 'UPDATE', schema: 'public', table: 'alerts' },
+          (payload) => {
+            const updated = payload.new as WildlifeAlert;
+            setAlerts((prev) =>
+              prev.map((a) => (a.id === updated.id ? updated : a))
+            );
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: 'DELETE', schema: 'public', table: 'alerts' },
+          (payload) => {
+            const deletedId = String((payload.old as { id?: string })?.id || '');
+            if (deletedId) {
+              setAlerts((prev) => prev.filter((a) => a.id !== deletedId));
+            }
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'nodes' },
+          () => {
+            fetchAllData();
+          }
+        )
+        .subscribe();
+
+      return () => {
+        client.removeChannel(channel);
+      };
+    }
+
+    const eventSource = new EventSource('/api/events');
+    const onInserted = (event: MessageEvent) => {
+      try {
+        const incoming = JSON.parse(event.data) as WildlifeAlert;
+        setAlerts((prev) => {
+          if (prev.some((a) => a.id === incoming.id)) return prev;
+          return [incoming, ...prev];
+        });
+        if (incoming.status === 'ACTIVE' && soundEnabledRef.current) {
+          playWildlifeAlarmChime();
+        }
+        fetchAllData();
+      } catch {
+        // Ignore malformed event payloads
+      }
+    };
+
+    const onUpdated = (event: MessageEvent) => {
+      try {
+        const updated = JSON.parse(event.data) as WildlifeAlert;
+        setAlerts((prev) =>
+          prev.map((a) => (a.id === updated.id ? updated : a))
+        );
+      } catch {
+        // Ignore malformed event payloads
+      }
+    };
+
+    const onDeleted = (event: MessageEvent) => {
+      try {
+        const payload = JSON.parse(event.data) as { id?: string };
+        if (payload.id) {
+          setAlerts((prev) => prev.filter((a) => a.id !== payload.id));
+        }
+      } catch {
+        // Ignore malformed event payloads
+      }
+    };
+
+    const onBulkDeleted = (event: MessageEvent) => {
+      try {
+        const payload = JSON.parse(event.data) as { ids?: string[] };
+        if (Array.isArray(payload.ids) && payload.ids.length > 0) {
+          const removedSet = new Set(payload.ids);
+          setAlerts((prev) => prev.filter((a) => !removedSet.has(a.id)));
+        }
+      } catch {
+        // Ignore malformed event payloads
+      }
+    };
+
+    eventSource.addEventListener('alert_inserted', onInserted);
+    eventSource.addEventListener('alert_updated', onUpdated);
+    eventSource.addEventListener('alert_deleted', onDeleted);
+    eventSource.addEventListener('alerts_bulk_deleted', onBulkDeleted);
+
+    return () => {
+      eventSource.removeEventListener('alert_inserted', onInserted);
+      eventSource.removeEventListener('alert_updated', onUpdated);
+      eventSource.removeEventListener('alert_deleted', onDeleted);
+      eventSource.removeEventListener('alerts_bulk_deleted', onBulkDeleted);
+      eventSource.close();
+    };
+  }, [authToken, fetchAllData]);
+
+  const handleAcknowledgeAlert = useCallback(
+    async (alertId: string) => {
+      if (isSupabaseBrowserConfigured && supabase) {
+        let { error } = await supabase
+          .from('alerts')
+          .update({ status: 'CLEARED', caution_until: null })
+          .eq('id', alertId);
+
+        if (error && (error.code === '42703' || error.code === 'PGRST204' || error.message.includes('caution_until'))) {
+          const fallback = await supabase
+            .from('alerts')
+            .update({ status: 'CLEARED' })
+            .eq('id', alertId);
+          error = fallback.error;
+        }
+
+        if (!error) {
+          setAlerts((prev) =>
+            prev.map((a) =>
+              a.id === alertId ? { ...a, status: 'CLEARED', caution_until: null } : a
+            )
+          );
+        }
+        return;
+      }
+
+      const res = await fetch(`/api/alerts/${encodeURIComponent(alertId)}/acknowledge`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ status: 'CLEARED' }),
+      });
+      if (res.status === 401) {
+        handleSignOut();
+        return;
+      }
+      if (res.ok) {
+        setAlerts((prev) =>
+          prev.map((a) =>
+            a.id === alertId ? { ...a, status: 'CLEARED', caution_until: null } : a
+          )
+        );
+      }
+    },
+    [authHeaders, handleSignOut]
+  );
+
+  // Safety net: auto-clear any CAUTION alert whose 60s countdown has elapsed (Admin sessions only)
+  const isAdmin = authUser?.role === 'ADMIN';
+  const autoClearingIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!authToken || !isAdmin) return;
+    const cautionAlerts = alerts.filter((a) => a.status === 'CAUTION');
+    if (cautionAlerts.length === 0) return;
+
+    const checkExpiredCaution = () => {
+      const now = Date.now();
+      for (const item of cautionAlerts) {
+        if (autoClearingIdsRef.current.has(item.id)) continue;
+        const expiryMs = item.caution_until
+          ? new Date(item.caution_until).getTime()
+          : new Date(item.last_verified_at || item.created_at).getTime() + 60_000;
+        if (Number.isFinite(expiryMs) && now >= expiryMs) {
+          autoClearingIdsRef.current.add(item.id);
+          handleAcknowledgeAlert(item.id).finally(() => {
+            autoClearingIdsRef.current.delete(item.id);
+          });
+        }
+      }
+    };
+
+    checkExpiredCaution();
+    const timer = window.setInterval(checkExpiredCaution, 1000);
+    return () => window.clearInterval(timer);
+  }, [authToken, isAdmin, alerts, handleAcknowledgeAlert]);
+
+  // Always routes through backend so BOTH the Supabase DB row AND the Supabase Storage photo are deleted
+  const handleDeleteAlert = useCallback(
+    async (alertId: string) => {
+      const res = await fetch(`/api/alerts/${encodeURIComponent(alertId)}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      if (res.status === 401) {
+        handleSignOut();
+        throw new Error('Session expired. Please sign in again.');
+      }
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Failed to delete alert.');
+      }
+      setAlerts((prev) => prev.filter((a) => a.id !== alertId));
+    },
+    [authHeaders, handleSignOut]
+  );
+
+  const handleBulkDeleteAlerts = useCallback(
+    async (payload: { ids?: string[]; scope?: 'cleared' | 'all' }) => {
+      const res = await fetch('/api/alerts/bulk-delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        handleSignOut();
+        throw new Error('Session expired. Please sign in again.');
+      }
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Failed to delete selected history.');
+      }
+      const data = (await res.json()) as {
+        deleted_count: number;
+        storage_deleted_count: number;
+        ids: string[];
+      };
+      const removed = new Set(data.ids || []);
+      setAlerts((prev) => prev.filter((a) => !removed.has(a.id)));
+      return data;
+    },
+    [authHeaders, handleSignOut]
+  );
+
+  // Render full-screen aesthetic login page before accessing the dashboard
+  if (!authToken || !authUser) {
+    return (
+      <LoginView
+        onAuthenticated={(token, user) => {
+          setAuthToken(token);
+          setAuthUser(user);
+          setActiveView('operations');
+        }}
+      />
+    );
+  }
+
+  const visibleNavItems = isAdmin
+    ? NAV_ITEMS
+    : NAV_ITEMS.filter(
+        (item) => item.id === 'operations' || item.id === 'analytics' || item.id === 'team'
+      );
+
+  const activeAlertCount = alerts.filter((a) => a.status === 'ACTIVE').length;
+  const cautionAlertCount = alerts.filter((a) => a.status === 'CAUTION').length;
+  const liveAttentionCount = activeAlertCount + cautionAlertCount;
+
+  return (
+    <div className="min-h-screen text-slate-100 flex flex-col">
+      {/* Clean 3-Zone Top Header Bar — All Role-Permitted Menus Visible Directly */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#060B10]/90 backdrop-blur-md">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-6">
+          {/* Zone 1: Single-line Brand Wordmark */}
+          <button
+            type="button"
+            onClick={() => setActiveView('operations')}
+            className="inline-flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-md"
+          >
+            <span className="h-8 w-8 rounded-lg bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center">
+              <Shield className="h-4 w-4 text-emerald-400" />
+            </span>
+            <span className="font-display text-lg font-bold tracking-tight text-slate-50">
+              WildGuard
+            </span>
+          </button>
+
+          {/* Zone 2: Primary Navigation Links */}
+          <nav
+            aria-label="Primary navigation"
+            className="flex items-center gap-1 sm:gap-6 overflow-x-auto no-scrollbar min-w-0"
+          >
+            {visibleNavItems.map((item) => {
+              const isActive = activeView === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveView(item.id)}
+                  className={`relative py-5 px-2 sm:px-1 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none ${
+                    isActive
+                      ? 'text-slate-50'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    {item.label}
+                    {item.id === 'operations' && liveAttentionCount > 0 && (
+                      <span
+                        className={`font-mono text-xs tabular-nums font-semibold ${
+                          activeAlertCount > 0 ? 'text-red-400' : 'text-amber-400'
+                        }`}
+                      >
+                        {liveAttentionCount}
+                      </span>
+                    )}
+                  </span>
+                  {isActive && (
+                    <span className="absolute inset-x-0 bottom-0 h-[2px] bg-emerald-400 rounded-full" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Zone 3: Sync Action + Sign Out */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => fetchAllData(true)}
+              disabled={refreshing}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+              Sync Corridor
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              title={`Sign out (${authUser.name} · ${isAdmin ? 'Admin' : 'Civilian'})`}
+              aria-label="Sign out"
+              className="p-2 rounded-lg border border-slate-800 bg-slate-900/70 hover:bg-slate-800 text-slate-400 hover:text-slate-100 transition-colors cursor-pointer shrink-0"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 sm:py-8 max-w-[1440px] w-full mx-auto">
+        {activeView === 'operations' && (
+          <LiveOperationsView
+            isAdmin={isAdmin}
+            nodes={nodes}
+            alerts={alerts}
+            loading={loading}
+            soundEnabled={soundEnabled}
+            onToggleSound={() => setSoundEnabled((prev) => !prev)}
+            onAcknowledgeAlert={handleAcknowledgeAlert}
+            onDeleteAlert={handleDeleteAlert}
+            onNavigateTestLab={() => setActiveView('test-lab')}
+          />
+        )}
+
+        {activeView === 'test-lab' && isAdmin && (
+          <ModelTestLabView
+            nodes={nodes}
+            health={health}
+            onAlertCreated={() => fetchAllData()}
+          />
+        )}
+
+        {activeView === 'analytics' && (
+          <AnalyticsLogsView
+            isAdmin={isAdmin}
+            alerts={alerts}
+            onAcknowledgeAlert={handleAcknowledgeAlert}
+            onDeleteAlert={handleDeleteAlert}
+            onBulkDeleteAlerts={handleBulkDeleteAlerts}
+          />
+        )}
+
+        {activeView === 'deliverables' && isAdmin && <DeploymentBlueprintView />}
+
+        {activeView === 'team' && (
+          <TeamView
+            isAdmin={isAdmin}
+            authToken={authToken}
+            onSessionExpired={handleSignOut}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

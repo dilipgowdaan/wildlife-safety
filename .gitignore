@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+.vercel/
+.DS_Store
+*.log
+.env*
+!.env.example
+!backend/.env.example
+backend/__pycache__/
+*.pyc
+mobile/node_modules/
+mobile/.expo/

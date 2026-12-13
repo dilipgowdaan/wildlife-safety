@@ -1,0 +1,169 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-body: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  body {
+    font-family: var(--font-body);
+    background-color: #060B10;
+    background-image: radial-gradient(
+      ellipse 80% 42% at 50% -12%,
+      rgba(16, 185, 129, 0.11),
+      rgba(6, 11, 16, 0) 70%
+    );
+    background-attachment: fixed;
+    color: #F1F5F9;
+    letter-spacing: 0.005em;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Elevated single-plane forest-slate surface */
+.glass-panel {
+  background: rgba(12, 19, 28, 0.84);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+}
+
+/* Subtle scrollbar for dark panels */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(6, 11, 16, 0.4);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(71, 85, 105, 0.45);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.65);
+}
+
+/* Dark-mode styling for OpenStreetMap / Leaflet corridor canvas */
+.leaflet-container {
+  background: #081018 !important;
+  font-family: var(--font-body) !important;
+}
+
+.leaflet-tile-pane {
+  filter: brightness(0.76) contrast(1.08) saturate(0.75) hue-rotate(182deg) invert(0.92);
+}
+
+.leaflet-popup-content-wrapper {
+  background: rgba(12, 19, 28, 0.97) !important;
+  color: #F1F5F9 !important;
+  border: 1px solid rgba(148, 163, 184, 0.22) !important;
+  border-radius: 12px !important;
+  box-shadow: 0 20px 35px -12px rgba(0, 0, 0, 0.72) !important;
+  padding: 0 !important;
+}
+
+.leaflet-popup-content {
+  margin: 0 !important;
+  min-width: 240px;
+}
+
+.leaflet-popup-tip {
+  background: rgba(12, 19, 28, 0.97) !important;
+}
+
+.leaflet-control-attribution {
+  background: rgba(6, 11, 16, 0.82) !important;
+  color: #94A3B8 !important;
+  font-size: 11px !important;
+}
+
+.leaflet-control-attribution a {
+  color: #CBD5E1 !important;
+}
+
+/* Pulsing crimson beacon exclusively for corridor map nodes with an active wildlife alert */
+@keyframes corridor-alert-ring {
+  0% {
+    transform: scale(0.8);
+    opacity: 0.9;
+  }
+  75% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+}
+
+.wildguard-marker-wrapper {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.wildguard-marker-core {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  border: 2px solid #F8FAFC;
+  position: relative;
+  z-index: 2;
+}
+
+.wildguard-marker-core--safe {
+  background-color: #10B981;
+  box-shadow: 0 0 12px rgba(16, 185, 129, 0.55);
+}
+
+.wildguard-marker-core--alert {
+  background-color: #EF4444;
+  box-shadow: 0 0 16px rgba(239, 68, 68, 0.85);
+}
+
+.wildguard-marker-core--caution {
+  background-color: #F59E0B;
+  box-shadow: 0 0 16px rgba(245, 158, 11, 0.85);
+}
+
+.wildguard-marker-pulse {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background-color: rgba(239, 68, 68, 0.55);
+  animation: corridor-alert-ring 1.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  z-index: 1;
+}
+
+.wildguard-marker-pulse--caution {
+  background-color: rgba(245, 158, 11, 0.55);
+  animation: corridor-alert-ring 2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wildguard-marker-pulse,
+  .wildguard-marker-pulse--caution {
+    animation: none;
+    opacity: 0.45;
+  }
+}

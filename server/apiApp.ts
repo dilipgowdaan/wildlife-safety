@@ -1,0 +1,1915 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express, { type Express, type Request, type Response } from 'express';
+import multer from 'multer';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function resolveProjectRoot(): string {
+  const fromCwd = process.cwd();
+  if (fs.existsSync(path.join(fromCwd, 'supabase')) || fs.existsSync(path.join(fromCwd, 'firmware'))) {
+    return fromCwd;
+  }
+  return path.resolve(__dirname, '..');
+}
+
+const PROJECT_ROOT = resolveProjectRoot();
+
+function cleanEnv(raw: string | undefined): string {
+  return (raw || '').trim().replace(/^["']|["']$/g, '').trim();
+}
+
+function detectSupabaseKeyType(
+  key: string
+): 'unset' | 'service_role' | 'anon' | 'sb_secret' | 'sb_publishable' | 'unknown' {
+  if (!key) return 'unset';
+  if (key.startsWith('sb_secret_')) return 'sb_secret';
+  if (key.startsWith('sb_publishable_')) return 'sb_publishable';
+  const parts = key.split('.');
+  if (parts.length === 3) {
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { role?: string };
+      if (payload.role === 'service_role') return 'service_role';
+      if (payload.role === 'anon') return 'anon';
+    } catch {
+      return 'unknown';
+    }
+  }
+  return 'unknown';
+}
+
+interface BBoxPrediction {
+  class: string;
+  confidence: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface NodeRecord {
+  id: string;
+  name: string;
+  latitude: number;
+  longitude: number;
+  battery_voltage: number;
+  status: 'ONLINE' | 'OFFLINE' | 'MAINTENANCE';
+  last_seen: string;
+}
+
+interface AlertRecord {
+  id: string;
+  node_id: string;
+  species: string;
+  confidence: number;
+  image_url: string;
+  latitude: number;
+  longitude: number;
+  battery_voltage: number;
+  status: 'ACTIVE' | 'CAUTION' | 'CLEARED' | 'RESOLVED';
+  last_verified_at: string;
+  caution_until: string | null;
+  created_at: string;
+}
+
+const GEMINI_API_KEY =
+  cleanEnv(process.env.USER_GEMINI_API_KEY) ||
+  cleanEnv(process.env.GOOGLE_API_KEY) ||
+  cleanEnv(process.env.GEMINI_API_KEY);
+const GEMINI_MODEL = cleanEnv(process.env.GEMINI_MODEL) || 'gemini-3.5-flash-lite';
+const GEMINI_FALLBACK_MODEL = 'gemini-4-hydrogen';
+const SUPABASE_URL = cleanEnv(process.env.SUPABASE_URL).replace(/\/+$/, '');
+const SUPABASE_SERVICE_ROLE_KEY = cleanEnv(process.env.SUPABASE_SERVICE_ROLE_KEY);
+const STORAGE_BUCKET = cleanEnv(process.env.SUPABASE_STORAGE_BUCKET) || 'wildlife-images';
+const ADMIN_USERNAME = cleanEnv(process.env.ADMIN_USERNAME) || 'Admin';
+const ADMIN_PASSWORD =
+  cleanEnv(process.env.ADMIN_PASSWORD) || cleanEnv(process.env.DASHBOARD_PASSCODE);
+const ENV_SESSION_SECRET = cleanEnv(process.env.SESSION_SECRET);
+
+// Session signing key: explicit SESSION_SECRET -> HMAC derived from ADMIN_PASSWORD -> per-process random 32 bytes
+const SESSION_SIGNING_KEY: Buffer = ENV_SESSION_SECRET
+  ? Buffer.from(ENV_SESSION_SECRET, 'utf8')
+  : ADMIN_PASSWORD
+  ? crypto.createHmac('sha256', 'wildguard-session-signing-v2').update(ADMIN_PASSWORD).digest()
+  : crypto.randomBytes(32);
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const LOGIN_RATE_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 15;
+const USERNAME_REGEX = /^[A-Za-z0-9_.-]{3,32}$/;
+
+type UserRole = 'ADMIN' | 'CIVILIAN';
+
+interface StoredUserRecord {
+  id: string;
+  username: string;
+  full_name: string;
+  role: UserRole;
+  password_hash: string;
+  password_salt: string;
+  created_at: string;
+}
+
+interface SessionUser {
+  id: string;
+  username: string;
+  name: string;
+  role: UserRole;
+}
+
+const sessionUsersStore: StoredUserRecord[] = [];
+const loginAttemptsByIp = new Map<string, { count: number; resetAt: number }>();
+
+function hashPasscodeScrypt(password: string, saltHex: string): string {
+  return crypto.scryptSync(password, saltHex, 64).toString('hex');
+}
+
+function timingSafeCompareStrings(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a).digest();
+  const digestB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+function isMissingUsersTableError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    error.code === '42P01' ||
+    error.code === 'PGRST205' ||
+    msg.includes('app_users') ||
+    msg.includes('schema cache') ||
+    msg.includes('does not exist')
+  );
+}
+
+function issueSessionToken(user: SessionUser): string {
+  const payload = {
+    id: user.id,
+    username: user.username.slice(0, 40),
+    name: user.name.slice(0, 80),
+    role: user.role,
+    iat: Date.now(),
+    exp: Date.now() + SESSION_TTL_MS,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', SESSION_SIGNING_KEY)
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifySessionToken(token: string): SessionUser | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SIGNING_KEY)
+    .update(payloadB64)
+    .digest('base64url');
+
+  if (!timingSafeCompareStrings(sigB64, expectedSig)) return null;
+
+  try {
+    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      id?: string;
+      username?: string;
+      name?: string;
+      role?: string;
+      exp?: number;
+    };
+    if (!decoded || typeof decoded.exp !== 'number' || decoded.exp <= Date.now()) {
+      return null;
+    }
+    const role: UserRole = decoded.role === 'ADMIN' ? 'ADMIN' : 'CIVILIAN';
+    return {
+      id: String(decoded.id || 'user'),
+      username: String(decoded.username || 'user'),
+      name: String(decoded.name || 'WildGuard User'),
+      role,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractBearerToken(req: Request): string {
+  const header = String(req.headers.authorization || '').trim();
+  if (!header.toLowerCase().startsWith('bearer ')) return '';
+  return header.slice(7).trim();
+}
+
+function requireAdminAuth(req: Request, res: Response, next: () => void): void {
+  const token = extractBearerToken(req);
+  const user = token ? verifySessionToken(token) : null;
+  if (!user) {
+    res.status(401).json({ error: 'Authentication required. Please sign in to WildGuard.' });
+    return;
+  }
+  if (user.role !== 'ADMIN') {
+    res.status(403).json({ error: 'Ranger / Admin access required for this action.' });
+    return;
+  }
+  next();
+}
+
+function checkLoginRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = loginAttemptsByIp.get(ip);
+  if (!entry || now >= entry.resetAt) {
+    loginAttemptsByIp.set(ip, { count: 1, resetAt: now + LOGIN_RATE_WINDOW_MS });
+    return true;
+  }
+  if (entry.count >= LOGIN_MAX_ATTEMPTS) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
+}
+
+const NODE_ID_REGEX = /^[A-Za-z0-9_-]{1,40}$/;
+const CAPTURE_ID_REGEX = /^[a-f0-9-]{36}$/;
+const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const CAUTION_DURATION_SECONDS = 60;
+
+const geminiAi = GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    })
+  : null;
+
+const ANIMAL_DETECTION_SYSTEM_INSTRUCTION =
+  'Detect all wild or domestic animals in this roadside image. ' +
+  'Ignore humans, vehicles, roads, foliage, shadows, and empty scenes. ' +
+  'Return JSON {"animals":[{"species":"Title Case","confidence":0.0-1.0,"box_2d":[ymin,xmin,ymax,xmax]}]} using 0-1000 scale, or {"animals":[]} if none.';
+
+function normalizeSpecies(raw: unknown): string {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) return 'Unknown';
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+/**
+ * Extracts exact pixel dimensions (width, height) from PNG, JPEG, or WebP headers
+ * so Gemini 0-1000 normalized boxes map accurately onto the original image pixel canvas.
+ */
+function getImageDimensions(buffer: Buffer): { width: number; height: number } {
+  if (
+    buffer.length >= 24 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    const width = buffer.readUInt32BE(16);
+    const height = buffer.readUInt32BE(20);
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  if (
+    buffer.length >= 30 &&
+    buffer.toString('ascii', 0, 4) === 'RIFF' &&
+    buffer.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    const chunkType = buffer.toString('ascii', 12, 16);
+    if (chunkType === 'VP8 ' && buffer.length >= 30) {
+      const width = buffer.readUInt16LE(26) & 0x3fff;
+      const height = buffer.readUInt16LE(28) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunkType === 'VP8L' && buffer.length >= 25) {
+      const bits = buffer.readUInt32LE(21);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunkType === 'VP8X' && buffer.length >= 30) {
+      const width = 1 + (buffer[24] | (buffer[25] << 8) | (buffer[26] << 16));
+      const height = 1 + (buffer[27] | (buffer[28] << 8) | (buffer[29] << 16));
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+
+  if (buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 4 < buffer.length) {
+      if (buffer[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      while (offset < buffer.length && buffer[offset] === 0xff) {
+        offset += 1;
+      }
+      if (offset >= buffer.length) break;
+      const marker = buffer[offset];
+      offset += 1;
+
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        continue;
+      }
+      if (offset + 2 > buffer.length) break;
+      const segmentLength = buffer.readUInt16BE(offset);
+      if (segmentLength < 2) break;
+
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && offset + 7 < buffer.length) {
+        const height = buffer.readUInt16BE(offset + 3);
+        const width = buffer.readUInt16BE(offset + 5);
+        if (width > 0 && height > 0) return { width, height };
+      }
+
+      offset += segmentLength;
+    }
+  }
+
+  return { width: 640, height: 480 };
+}
+
+function convertBox2dToPixelPrediction(
+  species: unknown,
+  confidence: unknown,
+  box2d: unknown,
+  imgWidth: number,
+  imgHeight: number
+): BBoxPrediction | null {
+  if (!Array.isArray(box2d) || box2d.length < 4) return null;
+
+  const rawYmin = Number(box2d[0]);
+  const rawXmin = Number(box2d[1]);
+  const rawYmax = Number(box2d[2]);
+  const rawXmax = Number(box2d[3]);
+  if (![rawYmin, rawXmin, rawYmax, rawXmax].every(Number.isFinite)) return null;
+
+  const ymin = Math.max(0, Math.min(1000, Math.min(rawYmin, rawYmax)));
+  const ymax = Math.max(0, Math.min(1000, Math.max(rawYmin, rawYmax)));
+  const xmin = Math.max(0, Math.min(1000, Math.min(rawXmin, rawXmax)));
+  const xmax = Math.max(0, Math.min(1000, Math.max(rawXmin, rawXmax)));
+
+  const x1 = (xmin / 1000) * imgWidth;
+  const y1 = (ymin / 1000) * imgHeight;
+  const x2 = (xmax / 1000) * imgWidth;
+  const y2 = (ymax / 1000) * imgHeight;
+
+  const width = Math.round((x2 - x1) * 100) / 100;
+  const height = Math.round((y2 - y1) * 100) / 100;
+  if (width <= 1 || height <= 1) return null;
+
+  const x = Math.round((x1 + width / 2) * 100) / 100;
+  const y = Math.round((y1 + height / 2) * 100) / 100;
+
+  let conf = Number(confidence ?? 0);
+  if (!Number.isFinite(conf)) conf = 0;
+  if (conf > 1 && conf <= 100) conf = conf / 100;
+  conf = Math.round(Math.max(0, Math.min(1, conf)) * 10000) / 10000;
+
+  const label = normalizeSpecies(species);
+  if (label === 'Unknown' || label.toLowerCase() === 'human' || label.toLowerCase() === 'person') {
+    return null;
+  }
+
+  return {
+    class: label,
+    confidence: conf,
+    x,
+    y,
+    width,
+    height,
+  };
+}
+
+async function callGeminiVisionDetector(
+  imageBuffer: Buffer,
+  mimeType: string
+): Promise<
+  | { ok: true; predictions: BBoxPrediction[]; modelUsed: string; inferenceMs: number }
+  | { ok: false; status: number; detail: string }
+> {
+  if (!geminiAi) {
+    return {
+      ok: false,
+      status: 503,
+      detail: 'GEMINI_API_KEY is not configured on the server.',
+    };
+  }
+
+  const { width: imgWidth, height: imgHeight } = getImageDimensions(imageBuffer);
+  const base64Image = imageBuffer.toString('base64');
+  const normalizedMime = mimeType === 'image/jpg' ? 'image/jpeg' : mimeType;
+
+  const modelsToTry =
+    GEMINI_MODEL === GEMINI_FALLBACK_MODEL
+      ? [GEMINI_MODEL]
+      : [GEMINI_MODEL, GEMINI_FALLBACK_MODEL];
+
+  let lastErrorMessage = 'Unknown Gemini Vision error';
+
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const activeModel = modelsToTry[i];
+    const isGemini4 = activeModel.startsWith('gemini-4-');
+    const inferenceStartedAt = performance.now();
+
+    try {
+      const response = await geminiAi.models.generateContent({
+        model: activeModel,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: normalizedMime,
+                data: base64Image,
+              },
+            },
+            {
+              text: 'Detect animals.',
+            },
+          ],
+        },
+        config: {
+          systemInstruction: ANIMAL_DETECTION_SYSTEM_INSTRUCTION,
+          ...(isGemini4 ? {} : { temperature: 0.1 }),
+          maxOutputTokens: 256,
+          thinkingConfig: {
+            thinkingLevel: isGemini4 ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+          },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              animals: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    species: { type: Type.STRING },
+                    confidence: { type: Type.NUMBER },
+                    box_2d: {
+                      type: Type.ARRAY,
+                      items: { type: Type.INTEGER },
+                    },
+                  },
+                  required: ['species', 'confidence', 'box_2d'],
+                },
+              },
+            },
+            required: ['animals'],
+          },
+        },
+      });
+
+      const inferenceMs = Math.round(performance.now() - inferenceStartedAt);
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        return { ok: true, predictions: [], modelUsed: activeModel, inferenceMs };
+      }
+
+      const parsed = JSON.parse(rawText) as {
+        animals?: Array<{
+          species?: unknown;
+          confidence?: unknown;
+          box_2d?: unknown;
+        }>;
+      };
+      const items = Array.isArray(parsed.animals) ? parsed.animals : [];
+
+      const predictions: BBoxPrediction[] = [];
+      for (const item of items) {
+        const converted = convertBox2dToPixelPrediction(
+          item.species,
+          item.confidence,
+          item.box_2d,
+          imgWidth,
+          imgHeight
+        );
+        if (converted) predictions.push(converted);
+      }
+
+      return { ok: true, predictions, modelUsed: activeModel, inferenceMs };
+    } catch (err) {
+      lastErrorMessage = err instanceof Error ? err.message : 'Unknown Gemini Vision error';
+      const isFallbackable =
+        lastErrorMessage.includes('NOT_FOUND') ||
+        lastErrorMessage.includes('404') ||
+        lastErrorMessage.includes('RESOURCE_EXHAUSTED') ||
+        lastErrorMessage.includes('429') ||
+        lastErrorMessage.includes('UNAVAILABLE') ||
+        lastErrorMessage.includes('503');
+      if (isFallbackable && i + 1 < modelsToTry.length) {
+        continue;
+      }
+      const isQuotaError =
+        lastErrorMessage.includes('RESOURCE_EXHAUSTED') || lastErrorMessage.includes('429');
+      return {
+        ok: false,
+        status: isQuotaError ? 429 : 422,
+        detail: `Gemini Vision API error: ${lastErrorMessage.slice(0, 320)}`,
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    status: 422,
+    detail: `Gemini Vision API error: ${lastErrorMessage.slice(0, 320)}`,
+  };
+}
+
+const supabaseAdmin: SupabaseClient | null =
+  SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
+    ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+    : null;
+
+function isMissingLifecycleColumnError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    error.code === '42703' ||
+    error.code === 'PGRST204' ||
+    msg.includes('last_verified_at') ||
+    msg.includes('caution_until')
+  );
+}
+
+const sessionNodes: NodeRecord[] = [
+  {
+    id: 'NODE-01',
+    name: 'Bannerghatta Main Corridor — North Gate',
+    latitude: 12.8007,
+    longitude: 77.577,
+    battery_voltage: 12.84,
+    status: 'ONLINE',
+    last_seen: new Date().toISOString(),
+  },
+  {
+    id: 'NODE-02',
+    name: 'Ragihalli–Bannerghatta Forest Crossing',
+    latitude: 12.7852,
+    longitude: 77.5914,
+    battery_voltage: 12.52,
+    status: 'ONLINE',
+    last_seen: new Date().toISOString(),
+  },
+];
+
+const sessionAlerts: AlertRecord[] = [];
+const sessionCaptures = new Map<string, { buffer: Buffer; contentType: string }>();
+const sseClients = new Set<Response>();
+
+function broadcastSse(eventName: string, payload: unknown): void {
+  const serialized = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(serialized);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_IMAGE_BYTES, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    const mime = (file.mimetype || '').toLowerCase();
+    if (ALLOWED_MIME_TYPES.has(mime)) {
+      cb(null, true);
+    } else {
+      cb(new Error(`Unsupported image type '${mime}'. Use JPEG, PNG, or WebP.`));
+    }
+  },
+});
+
+function extractSupabaseStoragePath(imageUrl: string): string | null {
+  if (!SUPABASE_URL || !imageUrl) return null;
+  const prefix = `${SUPABASE_URL}/storage/v1/object/public/${STORAGE_BUCKET}/`;
+  if (!imageUrl.startsWith(prefix)) return null;
+  const rawPath = decodeURIComponent(imageUrl.slice(prefix.length)).split('?')[0];
+  if (!rawPath || rawPath.includes('..') || rawPath.startsWith('/')) return null;
+  return rawPath;
+}
+
+const DELIVERABLE_CATALOG = [
+  {
+    id: 'test-esp32-devkit',
+    section: 'Bench Test — ESP32-CAM + DevKit V1',
+    filename: 'firmware/test_esp32_devkit_v1/test_esp32_devkit_v1.ino',
+    language: 'cpp',
+    relativePath: path.join('firmware', 'test_esp32_devkit_v1', 'test_esp32_devkit_v1.ino'),
+    summary:
+      '3-wire bench test for ESP32 DevKit V1: type "c" or press BOOT button to trigger ESP32-CAM and view detected species + photo URL in Serial Monitor.',
+  },
+  {
+    id: 'test-esp32-cam',
+    section: 'Bench Test — ESP32-CAM + DevKit V1',
+    filename: 'firmware/test_esp32_cam/test_esp32_cam.ino',
+    language: 'cpp',
+    relativePath: path.join('firmware', 'test_esp32_cam', 'test_esp32_cam.ino'),
+    summary:
+      '3-wire bench test for AI-Thinker ESP32-CAM (UART on GPIO 14/15): captures VGA JPEG, uploads to WildGuard /api/detect, prints JSON to Serial Monitor, and updates the webpage live.',
+  },
+  {
+    id: 'supabase-schema',
+    section: '1. Supabase SQL Schema & Storage Policies',
+    filename: 'supabase/schema.sql',
+    language: 'sql',
+    relativePath: path.join('supabase', 'schema.sql'),
+    summary:
+      'PostgreSQL tables (nodes, alerts with CAUTION/last_verified_at/caution_until + safe ALTER TABLE migration), RLS policies, wildlife-images bucket, and Realtime.',
+  },
+  {
+    id: 'fastapi-index',
+    section: '2. Python FastAPI Backend',
+    filename: 'backend/api/index.py',
+    language: 'python',
+    relativePath: path.join('backend', 'api', 'index.py'),
+    summary:
+      'Vercel-serverless FastAPI backend with /api/health, /api/detect (Gemini Vision + 20s recheck deduplication + 60s CAUTION), /api/nodes/{node_id}/clear, and /api/alerts/{id} delete.',
+  },
+  {
+    id: 'fastapi-requirements',
+    section: '2. Python FastAPI Backend',
+    filename: 'backend/requirements.txt',
+    language: 'text',
+    relativePath: path.join('backend', 'requirements.txt'),
+    summary: 'Lightweight Python dependencies for fast Vercel serverless cold starts.',
+  },
+  {
+    id: 'fastapi-vercel',
+    section: '2. Python FastAPI Backend',
+    filename: 'backend/vercel.json',
+    language: 'json',
+    relativePath: path.join('backend', 'vercel.json'),
+    summary: 'Vercel Python serverless routing configuration mapping /api/* to api/index.py.',
+  },
+  {
+    id: 'fastapi-env',
+    section: '2. Python FastAPI Backend',
+    filename: 'backend/.env.example',
+    language: 'bash',
+    relativePath: path.join('backend', '.env.example'),
+    summary: 'Environment variable template for Gemini Vision (GEMINI_API_KEY) and Supabase server secrets.',
+  },
+  {
+    id: 'esp32-devkit',
+    section: '3. ESP32 DevKit V1 Arduino Firmware',
+    filename: 'firmware/esp32_devkit_v1/esp32_devkit_v1.ino',
+    language: 'cpp',
+    relativePath: path.join('firmware', 'esp32_devkit_v1', 'esp32_devkit_v1.ino'),
+    summary:
+      'Non-blocking 4-state machine (SAFE, SCANNING, ACTIVE_ALERT with 20s RECHECK loop, CAUTION_SLOW 60s GO SLOW countdown + CLEAR_NODE), PIR+HC-SR04 fusion, LCD, LEDs, and buzzer.',
+  },
+  {
+    id: 'esp32-cam',
+    section: '4. ESP32-CAM Arduino Firmware',
+    filename: 'firmware/esp32_cam/esp32_cam.ino',
+    language: 'cpp',
+    relativePath: path.join('firmware', 'esp32_cam', 'esp32_cam.ino'),
+    summary:
+      'AI-Thinker ESP32-CAM handling CAPTURE (is_recheck=false), RECHECK (is_recheck=true), and CLEAR_NODE (/api/nodes/{node_id}/clear) over UART.',
+  },
+  {
+    id: 'expo-app',
+    section: '6. Expo Android App',
+    filename: 'mobile/App.js',
+    language: 'javascript',
+    relativePath: path.join('mobile', 'App.js'),
+    summary:
+      'Dual-mode React Native + Expo app for both Civilians (drivers/commuters) and Admins (rangers) with Login, Create Account, Supabase Realtime, GO SLOW countdowns, and Maps deep links.',
+  },
+  {
+    id: 'expo-package',
+    section: '6. Expo Android App',
+    filename: 'mobile/package.json',
+    language: 'json',
+    relativePath: path.join('mobile', 'package.json'),
+    summary: 'Expo SDK 52 and Supabase dependencies for the Ranger Companion app.',
+  },
+] as const;
+
+export function createApiApp(): Express {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+
+  app.use('/api', (req: Request, res: Response, next) => {
+    // Keep wildcard CORS strictly off authentication & protected mutation endpoints
+    const isAuthOrProtected =
+      req.path.startsWith('/auth') ||
+      (req.path.startsWith('/alerts') && req.method !== 'GET');
+
+    if (!isAuthOrProtected) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    } else {
+      res.setHeader('Vary', 'Origin');
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  async function findUserByUsername(username: string): Promise<StoredUserRecord | null> {
+    const targetLower = username.trim().toLowerCase();
+    if (!targetLower) return null;
+
+    if (supabaseAdmin) {
+      const { data, error } = await supabaseAdmin
+        .from('app_users')
+        .select('*')
+        .ilike('username', targetLower)
+        .limit(1);
+      if (!error && data && data.length > 0) {
+        return data[0] as StoredUserRecord;
+      }
+      if (!error) {
+        return sessionUsersStore.find((u) => u.username.toLowerCase() === targetLower) || null;
+      }
+      if (!isMissingUsersTableError(error)) {
+        throw new Error(error.message);
+      }
+    }
+
+    return sessionUsersStore.find((u) => u.username.toLowerCase() === targetLower) || null;
+  }
+
+  async function hasAnyAdminAccount(): Promise<boolean> {
+    if (ADMIN_PASSWORD) return true;
+    if (sessionUsersStore.some((u) => u.role === 'ADMIN')) return true;
+
+    if (supabaseAdmin) {
+      const { data, error } = await supabaseAdmin
+        .from('app_users')
+        .select('id')
+        .eq('role', 'ADMIN')
+        .limit(1);
+      if (!error && data && data.length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function createStoredUser(input: {
+    username: string;
+    fullName: string;
+    password: string;
+    role: UserRole;
+  }): Promise<{ ok: true; user: StoredUserRecord } | { ok: false; status: number; error: string }> {
+    const existing = await findUserByUsername(input.username);
+    if (existing) {
+      return { ok: false, status: 409, error: `Username "${input.username}" is already taken.` };
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hashHex = hashPasscodeScrypt(input.password, salt);
+    const nowIso = new Date().toISOString();
+
+    if (supabaseAdmin) {
+      const { data, error } = await supabaseAdmin
+        .from('app_users')
+        .insert({
+          username: input.username,
+          full_name: input.fullName,
+          role: input.role,
+          password_hash: hashHex,
+          password_salt: salt,
+        })
+        .select('*')
+        .single();
+
+      if (!error && data) {
+        return { ok: true, user: data as StoredUserRecord };
+      }
+      if (error && !isMissingUsersTableError(error)) {
+        if (error.code === '23505') {
+          return { ok: false, status: 409, error: `Username "${input.username}" is already taken.` };
+        }
+        return { ok: false, status: 502, error: `Account storage error: ${error.message}` };
+      }
+    }
+
+    const record: StoredUserRecord = {
+      id: crypto.randomUUID(),
+      username: input.username,
+      full_name: input.fullName,
+      role: input.role,
+      password_hash: hashHex,
+      password_salt: salt,
+      created_at: nowIso,
+    };
+    sessionUsersStore.push(record);
+    return { ok: true, user: record };
+  }
+
+  // GET /api/auth/status
+  app.get('/api/auth/status', async (_req: Request, res: Response) => {
+    const adminReady = await hasAnyAdminAccount();
+    res.json({
+      needsAdminSetup: !adminReady,
+      adminUsername: ADMIN_USERNAME,
+      configuredViaEnv: Boolean(ADMIN_PASSWORD),
+    });
+  });
+
+  // POST /api/auth/setup (One-time bootstrap for initial Admin account when ADMIN_PASSWORD env is unset)
+  app.post('/api/auth/setup', async (req: Request, res: Response) => {
+    if (await hasAnyAdminAccount()) {
+      res.status(409).json({
+        error: 'An Admin account is already configured. Please sign in instead.',
+      });
+      return;
+    }
+
+    const username = String(req.body?.username || ADMIN_USERNAME).trim();
+    const fullName = String(req.body?.full_name || req.body?.name || 'Lead Ranger Admin').trim().slice(0, 80);
+    const password = String(req.body?.password || req.body?.passcode || '');
+
+    if (!USERNAME_REGEX.test(username)) {
+      res.status(400).json({ error: 'Username must be 3–32 characters (letters, numbers, ., _, -).' });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Choose an Admin password between 6 and 128 characters.' });
+      return;
+    }
+
+    const created = await createStoredUser({
+      username,
+      fullName: fullName || 'Lead Ranger Admin',
+      password,
+      role: 'ADMIN',
+    });
+
+    if (!created.ok) {
+      res.status(created.status).json({ error: created.error });
+      return;
+    }
+
+    const sessionUser: SessionUser = {
+      id: created.user.id,
+      username: created.user.username,
+      name: created.user.full_name,
+      role: 'ADMIN',
+    };
+    const token = issueSessionToken(sessionUser);
+    res.status(201).json({ token, user: sessionUser });
+  });
+
+  // POST /api/auth/register (Public account creation — creates CIVILIAN / Driver accounts)
+  app.post('/api/auth/register', async (req: Request, res: Response) => {
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
+    if (!checkLoginRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many requests. Wait a few minutes and try again.' });
+      return;
+    }
+
+    const username = String(req.body?.username || '').trim();
+    const fullName = String(req.body?.full_name || req.body?.name || '').trim().slice(0, 80);
+    const password = String(req.body?.password || '');
+
+    if (!USERNAME_REGEX.test(username)) {
+      res.status(400).json({
+        error: 'Username must be 3–32 characters using letters, numbers, dots, hyphens, or underscores.',
+      });
+      return;
+    }
+    if (username.toLowerCase() === ADMIN_USERNAME.toLowerCase()) {
+      res.status(409).json({ error: `Username "${ADMIN_USERNAME}" is reserved for the Ranger Administrator.` });
+      return;
+    }
+    if (fullName.length < 2) {
+      res.status(400).json({ error: 'Please enter your full name.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+      return;
+    }
+
+    const created = await createStoredUser({
+      username,
+      fullName,
+      password,
+      role: 'CIVILIAN',
+    });
+
+    if (!created.ok) {
+      res.status(created.status).json({ error: created.error });
+      return;
+    }
+
+    const sessionUser: SessionUser = {
+      id: created.user.id,
+      username: created.user.username,
+      name: created.user.full_name,
+      role: 'CIVILIAN',
+    };
+    const token = issueSessionToken(sessionUser);
+    res.status(201).json({ token, user: sessionUser });
+  });
+
+  // POST /api/auth/login (Works for both Admin/Ranger and Civilian accounts)
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
+    if (!checkLoginRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many sign-in attempts. Wait a few minutes and try again.' });
+      return;
+    }
+
+    const username = String(req.body?.username || req.body?.email || '').trim();
+    const password = String(req.body?.password || req.body?.passcode || '');
+
+    if (!username || !password || password.length > 128) {
+      res.status(400).json({ error: 'Enter both your username and password.' });
+      return;
+    }
+
+    // 1. Check server-configured env Admin credential first (always overrides fallback)
+    if (
+      ADMIN_PASSWORD &&
+      username.toLowerCase() === ADMIN_USERNAME.toLowerCase() &&
+      timingSafeCompareStrings(password, ADMIN_PASSWORD)
+    ) {
+      const sessionUser: SessionUser = {
+        id: 'env-admin',
+        username: ADMIN_USERNAME,
+        name: 'Ranger Admin',
+        role: 'ADMIN',
+      };
+      const token = issueSessionToken(sessionUser);
+      res.json({ token, user: sessionUser });
+      return;
+    }
+
+    // 2. Look up user in Supabase app_users / session memory
+    try {
+      const userRecord = await findUserByUsername(username);
+      if (!userRecord) {
+        const adminReady = await hasAnyAdminAccount();
+        if (!adminReady && username.toLowerCase() === ADMIN_USERNAME.toLowerCase()) {
+          res.status(409).json({
+            error: 'Admin password has not been initialized yet. Set it once in the Admin Setup tab.',
+            needsAdminSetup: true,
+          });
+          return;
+        }
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+
+      const candidateHash = hashPasscodeScrypt(password, userRecord.password_salt);
+      if (!timingSafeCompareStrings(candidateHash, userRecord.password_hash)) {
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+
+      const sessionUser: SessionUser = {
+        id: userRecord.id,
+        username: userRecord.username,
+        name: userRecord.full_name,
+        role: userRecord.role,
+      };
+      const token = issueSessionToken(sessionUser);
+      res.json({ token, user: sessionUser });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to verify credentials right now.',
+      });
+    }
+  });
+
+  // GET /api/auth/verify
+  app.get('/api/auth/verify', (req: Request, res: Response) => {
+    const token = extractBearerToken(req);
+    const user = token ? verifySessionToken(token) : null;
+    if (!user) {
+      res.status(401).json({ authenticated: false });
+      return;
+    }
+    res.json({ authenticated: true, user });
+  });
+
+  // GET /api/auth/users (Admin-only account directory)
+  app.get('/api/auth/users', requireAdminAuth, async (_req: Request, res: Response) => {
+    const accounts: Array<{
+      id: string;
+      username: string;
+      full_name: string;
+      role: UserRole;
+      created_at: string;
+    }> = [];
+
+    if (ADMIN_PASSWORD) {
+      accounts.push({
+        id: 'env-admin',
+        username: ADMIN_USERNAME,
+        full_name: 'Ranger Admin (Environment)',
+        role: 'ADMIN',
+        created_at: new Date().toISOString(),
+      });
+    }
+
+    if (supabaseAdmin) {
+      const { data, error } = await supabaseAdmin
+        .from('app_users')
+        .select('id, username, full_name, role, created_at')
+        .order('created_at', { ascending: false })
+        .limit(100);
+
+      if (!error && data) {
+        for (const row of data) {
+          if (!accounts.some((a) => a.username.toLowerCase() === String(row.username).toLowerCase())) {
+            accounts.push({
+              id: String(row.id),
+              username: String(row.username),
+              full_name: String(row.full_name),
+              role: row.role === 'ADMIN' ? 'ADMIN' : 'CIVILIAN',
+              created_at: String(row.created_at),
+            });
+          }
+        }
+        res.json({ users: accounts });
+        return;
+      }
+    }
+
+    for (const row of sessionUsersStore) {
+      if (!accounts.some((a) => a.username.toLowerCase() === row.username.toLowerCase())) {
+        accounts.push({
+          id: row.id,
+          username: row.username,
+          full_name: row.full_name,
+          role: row.role,
+          created_at: row.created_at,
+        });
+      }
+    }
+    res.json({ users: accounts });
+  });
+
+  // POST /api/auth/admin/create-user (Admin-only creation of Ranger/Admin or Civilian accounts)
+  app.post('/api/auth/admin/create-user', requireAdminAuth, async (req: Request, res: Response) => {
+    const username = String(req.body?.username || '').trim();
+    const fullName = String(req.body?.full_name || '').trim().slice(0, 80);
+    const password = String(req.body?.password || '');
+    const role: UserRole = req.body?.role === 'ADMIN' ? 'ADMIN' : 'CIVILIAN';
+
+    if (!USERNAME_REGEX.test(username)) {
+      res.status(400).json({ error: 'Username must be 3–32 characters (letters, numbers, ., _, -).' });
+      return;
+    }
+    if (fullName.length < 2) {
+      res.status(400).json({ error: 'Enter the account holder full name.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+      return;
+    }
+
+    const created = await createStoredUser({ username, fullName, password, role });
+    if (!created.ok) {
+      res.status(created.status).json({ error: created.error });
+      return;
+    }
+
+    res.status(201).json({
+      user: {
+        id: created.user.id,
+        username: created.user.username,
+        full_name: created.user.full_name,
+        role: created.user.role,
+        created_at: created.user.created_at,
+      },
+    });
+  });
+
+  // GET /api/health
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    let supabaseStatus = 'not_configured';
+    let supabaseSchemaMissing = false;
+    if (supabaseAdmin) {
+      try {
+        const { error } = await supabaseAdmin.from('nodes').select('id').limit(1);
+        if (error) {
+          supabaseStatus = `error: ${error.message}`;
+          if (
+            error.message.includes('schema cache') ||
+            error.message.includes('does not exist') ||
+            error.code === 'PGRST205' ||
+            error.code === '42P01'
+          ) {
+            supabaseSchemaMissing = true;
+          }
+        } else {
+          supabaseStatus = 'connected';
+        }
+      } catch {
+        supabaseStatus = 'unreachable';
+      }
+    }
+
+    res.json({
+      status: 'ok',
+      service: 'wildguard-api',
+      gemini_model: GEMINI_MODEL,
+      gemini_configured: Boolean(GEMINI_API_KEY),
+      roboflow_model_id: GEMINI_MODEL,
+      roboflow_configured: Boolean(GEMINI_API_KEY),
+      vision_configured: Boolean(GEMINI_API_KEY),
+      supabase_status: supabaseStatus,
+      storage_mode: supabaseAdmin && !supabaseSchemaMissing ? 'supabase' : 'session',
+      diagnostics: {
+        gemini_configured: Boolean(GEMINI_API_KEY),
+        supabase_url_valid: /^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(SUPABASE_URL),
+        supabase_service_key_type: detectSupabaseKeyType(SUPABASE_SERVICE_ROLE_KEY),
+        supabase_schema_missing: supabaseSchemaMissing,
+        vite_supabase_url_set: Boolean(cleanEnv(process.env.VITE_SUPABASE_URL)),
+        vite_supabase_anon_key_set: Boolean(cleanEnv(process.env.VITE_SUPABASE_ANON_KEY)),
+        vite_api_base_url_set: Boolean(cleanEnv(process.env.VITE_API_BASE_URL)),
+      },
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // GET /api/events (SSE fallback when Supabase Realtime is not configured)
+  app.get('/api/events', (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+
+    sseClients.add(res);
+    req.on('close', () => {
+      sseClients.delete(res);
+    });
+  });
+
+  // GET /api/nodes
+  app.get('/api/nodes', async (_req: Request, res: Response) => {
+    if (supabaseAdmin) {
+      const { data, error } = await supabaseAdmin
+        .from('nodes')
+        .select('*')
+        .order('id', { ascending: true });
+      if (!error) {
+        res.json({ nodes: data ?? [], source: 'supabase' });
+        return;
+      }
+      res.json({ nodes: sessionNodes, source: 'session_fallback', warning: error.message });
+      return;
+    }
+
+    res.json({ nodes: sessionNodes, source: 'session' });
+  });
+
+  // GET /api/alerts
+  app.get('/api/alerts', async (_req: Request, res: Response) => {
+    if (supabaseAdmin) {
+      const { data, error } = await supabaseAdmin
+        .from('alerts')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(200);
+      if (!error) {
+        res.json({ alerts: data ?? [], source: 'supabase' });
+        return;
+      }
+      res.json({ alerts: sessionAlerts, source: 'session_fallback', warning: error.message });
+      return;
+    }
+
+    res.json({ alerts: sessionAlerts, source: 'session' });
+  });
+
+  // PATCH /api/alerts/:id/acknowledge
+  app.patch('/api/alerts/:id/acknowledge', requireAdminAuth, async (req: Request, res: Response) => {
+    const alertId = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(alertId)) {
+      res.status(400).json({ error: 'Invalid alert identifier.' });
+      return;
+    }
+
+    const nextStatus = req.body?.status === 'RESOLVED' ? 'RESOLVED' : 'CLEARED';
+
+    if (supabaseAdmin) {
+      let updateRes = await supabaseAdmin
+        .from('alerts')
+        .update({ status: nextStatus, caution_until: null })
+        .eq('id', alertId)
+        .select('*')
+        .single();
+
+      if (updateRes.error && isMissingLifecycleColumnError(updateRes.error)) {
+        updateRes = await supabaseAdmin
+          .from('alerts')
+          .update({ status: nextStatus })
+          .eq('id', alertId)
+          .select('*')
+          .single();
+      }
+
+      if (updateRes.error) {
+        res.status(502).json({ error: updateRes.error.message });
+        return;
+      }
+      broadcastSse('alert_updated', updateRes.data);
+      res.json({ alert: updateRes.data });
+      return;
+    }
+
+    const existing = sessionAlerts.find((a) => a.id === alertId);
+    if (!existing) {
+      res.status(404).json({ error: 'Alert not found.' });
+      return;
+    }
+    existing.status = nextStatus;
+    existing.caution_until = null;
+    broadcastSse('alert_updated', existing);
+    res.json({ alert: existing });
+  });
+
+  // POST /api/nodes/:node_id/clear
+  app.post('/api/nodes/:node_id/clear', async (req: Request, res: Response) => {
+    const nodeId = String(req.params.node_id || '').trim();
+    if (!NODE_ID_REGEX.test(nodeId)) {
+      res.status(400).json({ error: 'Invalid node_id format.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+
+    if (supabaseAdmin) {
+      await supabaseAdmin
+        .from('nodes')
+        .update({ last_seen: nowIso, status: 'ONLINE' })
+        .eq('id', nodeId);
+
+      let clearRes = await supabaseAdmin
+        .from('alerts')
+        .update({ status: 'CLEARED', caution_until: null })
+        .eq('node_id', nodeId)
+        .eq('status', 'CAUTION')
+        .select('*');
+
+      if (clearRes.error && isMissingLifecycleColumnError(clearRes.error)) {
+        clearRes = await supabaseAdmin
+          .from('alerts')
+          .update({ status: 'CLEARED' })
+          .eq('node_id', nodeId)
+          .eq('status', 'CAUTION')
+          .select('*');
+      }
+
+      if (clearRes.error) {
+        res.status(502).json({ error: clearRes.error.message });
+        return;
+      }
+
+      const clearedRows = clearRes.data ?? [];
+      for (const row of clearedRows) {
+        broadcastSse('alert_updated', row);
+      }
+
+      res.json({
+        cleared: true,
+        node_id: nodeId,
+        cleared_count: clearedRows.length,
+        state: 'SAFE',
+        alerts: clearedRows,
+      });
+      return;
+    }
+
+    const existingNode = sessionNodes.find((n) => n.id === nodeId);
+    if (existingNode) {
+      existingNode.last_seen = nowIso;
+      existingNode.status = 'ONLINE';
+    }
+
+    const clearedRows: AlertRecord[] = [];
+    for (const alert of sessionAlerts) {
+      if (alert.node_id === nodeId && alert.status === 'CAUTION') {
+        alert.status = 'CLEARED';
+        alert.caution_until = null;
+        clearedRows.push(alert);
+        broadcastSse('alert_updated', alert);
+      }
+    }
+
+    res.json({
+      cleared: true,
+      node_id: nodeId,
+      cleared_count: clearedRows.length,
+      state: 'SAFE',
+      alerts: clearedRows,
+    });
+  });
+
+  // DELETE /api/alerts/:id
+  app.delete('/api/alerts/:id', requireAdminAuth, async (req: Request, res: Response) => {
+    const alertId = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(alertId)) {
+      res.status(400).json({ error: 'Invalid alert identifier.' });
+      return;
+    }
+
+    if (supabaseAdmin) {
+      const { data: existing, error: fetchErr } = await supabaseAdmin
+        .from('alerts')
+        .select('id, image_url')
+        .eq('id', alertId)
+        .maybeSingle();
+
+      if (fetchErr) {
+        res.status(502).json({ error: fetchErr.message });
+        return;
+      }
+      if (!existing) {
+        res.status(404).json({ error: 'Alert not found.' });
+        return;
+      }
+
+      let storageDeleted = false;
+      const objectPath = extractSupabaseStoragePath(String(existing.image_url || ''));
+      if (objectPath) {
+        const { error: storageErr } = await supabaseAdmin.storage
+          .from(STORAGE_BUCKET)
+          .remove([objectPath]);
+        storageDeleted = !storageErr;
+      }
+
+      const { error: deleteErr } = await supabaseAdmin
+        .from('alerts')
+        .delete()
+        .eq('id', alertId);
+
+      if (deleteErr) {
+        res.status(502).json({ error: deleteErr.message });
+        return;
+      }
+
+      broadcastSse('alert_deleted', { id: alertId });
+      res.json({ deleted: true, id: alertId, storage_deleted: storageDeleted });
+      return;
+    }
+
+    const idx = sessionAlerts.findIndex((a) => a.id === alertId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Alert not found.' });
+      return;
+    }
+    const [removed] = sessionAlerts.splice(idx, 1);
+    if (removed.image_url?.startsWith('/api/captures/')) {
+      sessionCaptures.delete(removed.image_url.replace('/api/captures/', ''));
+    }
+    broadcastSse('alert_deleted', { id: alertId });
+    res.json({ deleted: true, id: alertId, storage_deleted: true });
+  });
+
+  // POST /api/alerts/bulk-delete
+  app.post('/api/alerts/bulk-delete', requireAdminAuth, async (req: Request, res: Response) => {
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const scope = typeof req.body?.scope === 'string' ? req.body.scope : '';
+    const validIds = rawIds
+      .map((id: unknown) => String(id || '').trim())
+      .filter((id: string) => /^[a-zA-Z0-9_-]{8,64}$/.test(id));
+
+    if (validIds.length === 0 && scope !== 'cleared' && scope !== 'all') {
+      res.status(400).json({ error: 'Provide valid alert ids or scope ("cleared" | "all").' });
+      return;
+    }
+
+    if (supabaseAdmin) {
+      let query = supabaseAdmin.from('alerts').select('id, image_url, status');
+      if (validIds.length > 0) {
+        query = query.in('id', validIds);
+      } else if (scope === 'cleared') {
+        query = query.in('status', ['CLEARED', 'RESOLVED']);
+      }
+
+      const { data: targets, error: fetchErr } = await query;
+      if (fetchErr) {
+        res.status(502).json({ error: fetchErr.message });
+        return;
+      }
+
+      const list = targets || [];
+      if (list.length === 0) {
+        res.json({ deleted_count: 0, storage_deleted_count: 0, ids: [] });
+        return;
+      }
+
+      const storagePaths = list
+        .map((row) => extractSupabaseStoragePath(String(row.image_url || '')))
+        .filter((p): p is string => Boolean(p));
+
+      let storageDeletedCount = 0;
+      if (storagePaths.length > 0) {
+        const { data: removedFiles, error: storageErr } = await supabaseAdmin.storage
+          .from(STORAGE_BUCKET)
+          .remove(storagePaths);
+        if (!storageErr) {
+          storageDeletedCount = removedFiles?.length ?? storagePaths.length;
+        }
+      }
+
+      const idsToDelete = list.map((row) => String(row.id));
+      const { error: deleteErr } = await supabaseAdmin
+        .from('alerts')
+        .delete()
+        .in('id', idsToDelete);
+
+      if (deleteErr) {
+        res.status(502).json({ error: deleteErr.message });
+        return;
+      }
+
+      broadcastSse('alerts_bulk_deleted', { ids: idsToDelete });
+      res.json({
+        deleted_count: idsToDelete.length,
+        storage_deleted_count: storageDeletedCount,
+        ids: idsToDelete,
+      });
+      return;
+    }
+
+    const toDelete = new Set<string>();
+    for (const a of sessionAlerts) {
+      if (validIds.length > 0) {
+        if (validIds.includes(a.id)) toDelete.add(a.id);
+      } else if (
+        scope === 'all' ||
+        (scope === 'cleared' && (a.status === 'CLEARED' || a.status === 'RESOLVED'))
+      ) {
+        toDelete.add(a.id);
+      }
+    }
+
+    for (let i = sessionAlerts.length - 1; i >= 0; i--) {
+      if (toDelete.has(sessionAlerts[i].id)) {
+        const [removed] = sessionAlerts.splice(i, 1);
+        if (removed.image_url?.startsWith('/api/captures/')) {
+          sessionCaptures.delete(removed.image_url.replace('/api/captures/', ''));
+        }
+      }
+    }
+
+    const deletedIds = Array.from(toDelete);
+    broadcastSse('alerts_bulk_deleted', { ids: deletedIds });
+    res.json({
+      deleted_count: deletedIds.length,
+      storage_deleted_count: deletedIds.length,
+      ids: deletedIds,
+    });
+  });
+
+  // GET /api/captures/:id
+  app.get('/api/captures/:id', (req: Request, res: Response) => {
+    const captureId = String(req.params.id || '');
+    if (!CAPTURE_ID_REGEX.test(captureId)) {
+      res.status(400).json({ error: 'Invalid capture ID.' });
+      return;
+    }
+    const item = sessionCaptures.get(captureId);
+    if (!item) {
+      res.status(404).json({ error: 'Capture not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', item.contentType);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.send(item.buffer);
+  });
+
+  // POST /api/detect
+  app.post('/api/detect', (req: Request, res: Response) => {
+    upload.single('file')(req, res, async (multerErr) => {
+      if (multerErr) {
+        res.status(400).json({ detail: multerErr.message });
+        return;
+      }
+
+      if (!req.file || req.file.buffer.length === 0) {
+        res.status(400).json({ detail: 'An image file field named "file" is required.' });
+        return;
+      }
+
+      if (!GEMINI_API_KEY) {
+        res.status(503).json({
+          detail: 'GEMINI_API_KEY is not configured on the server.',
+        });
+        return;
+      }
+
+      const nodeId = String(req.body.node_id || 'NODE-01').trim();
+      const latitude = Number(req.body.latitude ?? 12.8007);
+      const longitude = Number(req.body.longitude ?? 77.577);
+      const batteryVoltage = Number(req.body.battery_voltage ?? 12.6);
+      const confidenceThreshold = Number(req.body.confidence_threshold ?? 0.55);
+      const dryRun = ['true', '1', 'yes'].includes(String(req.body.dry_run ?? 'false').toLowerCase());
+      const isRecheck = ['true', '1', 'yes'].includes(String(req.body.is_recheck ?? 'false').toLowerCase());
+
+      if (!NODE_ID_REGEX.test(nodeId)) {
+        res.status(400).json({ detail: 'Invalid node_id format.' });
+        return;
+      }
+      if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+        res.status(400).json({ detail: 'Invalid latitude.' });
+        return;
+      }
+      if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+        res.status(400).json({ detail: 'Invalid longitude.' });
+        return;
+      }
+      if (!Number.isFinite(confidenceThreshold) || confidenceThreshold < 0.05 || confidenceThreshold > 0.99) {
+        res.status(400).json({ detail: 'confidence_threshold must be between 0.05 and 0.99.' });
+        return;
+      }
+
+      const safeBattery = Number.isFinite(batteryVoltage)
+        ? Math.round(Math.min(Math.max(batteryVoltage, 0), 24) * 100) / 100
+        : 12.6;
+
+      const requestStartedAt = performance.now();
+      const mimeType = req.file.mimetype === 'image/jpg' ? 'image/jpeg' : req.file.mimetype;
+
+      const visionRes = await callGeminiVisionDetector(req.file.buffer, mimeType);
+      if (!visionRes.ok) {
+        res.status(visionRes.status).json({ detail: visionRes.detail });
+        return;
+      }
+
+      const predictions = visionRes.predictions
+        .filter((pred) => pred.confidence >= confidenceThreshold)
+        .sort((a, b) => b.confidence - a.confidence);
+
+      const inferenceMs = visionRes.inferenceMs;
+      const alertTriggered = predictions.length > 0;
+      const topSpecies = alertTriggered ? predictions[0].class : null;
+      const topConfidence = alertTriggered ? predictions[0].confidence : 0;
+
+      let imageUrl: string | null = null;
+      let savedToDb = false;
+      let lifecycleState: 'SAFE' | 'ACTIVE' | 'CAUTION' = alertTriggered ? 'ACTIVE' : 'SAFE';
+      let cautionSeconds = 0;
+      let cautionUntil: string | null = null;
+      let alertId: string | null = null;
+      let saveReason = dryRun
+        ? 'Dry Run mode is active (switch to Simulate Live Alert to save)'
+        : 'No wildlife detected (Road Clear)';
+
+      const nowIso = new Date().toISOString();
+
+      if (alertTriggered && !dryRun) {
+        const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+
+        if (supabaseAdmin) {
+          const stamp = nowIso.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+          const safeSlug = (topSpecies || 'wildlife').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+          const objectPath = `${nodeId}/${stamp}_${safeSlug}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
+
+          const { error: uploadErr } = await supabaseAdmin.storage
+            .from(STORAGE_BUCKET)
+            .upload(objectPath, req.file.buffer, {
+              contentType: mimeType,
+              upsert: false,
+            });
+
+          if (uploadErr) {
+            res.status(502).json({ detail: `Supabase Storage upload failed: ${uploadErr.message}` });
+            return;
+          }
+
+          const { data: pubData } = supabaseAdmin.storage
+            .from(STORAGE_BUCKET)
+            .getPublicUrl(objectPath);
+          imageUrl = pubData.publicUrl;
+
+          const { data: updatedNodes } = await supabaseAdmin
+            .from('nodes')
+            .update({
+              battery_voltage: safeBattery,
+              last_seen: nowIso,
+              status: 'ONLINE',
+            })
+            .eq('id', nodeId)
+            .select('id');
+
+          if (!updatedNodes || updatedNodes.length === 0) {
+            await supabaseAdmin.from('nodes').insert({
+              id: nodeId,
+              name: `Roadside Edge Node ${nodeId}`,
+              latitude,
+              longitude,
+              battery_voltage: safeBattery,
+              status: 'ONLINE',
+              last_seen: nowIso,
+            });
+          }
+
+          const { data: existingOngoing } = await supabaseAdmin
+            .from('alerts')
+            .select('id, status')
+            .eq('node_id', nodeId)
+            .in('status', ['ACTIVE', 'CAUTION'])
+            .order('created_at', { ascending: false })
+            .limit(1);
+
+          const ongoingRow = existingOngoing && existingOngoing.length > 0 ? existingOngoing[0] : null;
+
+          if (ongoingRow) {
+            let updateRes = await supabaseAdmin
+              .from('alerts')
+              .update({
+                status: 'ACTIVE',
+                species: topSpecies || 'Wildlife',
+                confidence: topConfidence,
+                image_url: imageUrl,
+                last_verified_at: nowIso,
+                caution_until: null,
+              })
+              .eq('id', ongoingRow.id)
+              .select('*')
+              .single();
+
+            if (updateRes.error && isMissingLifecycleColumnError(updateRes.error)) {
+              updateRes = await supabaseAdmin
+                .from('alerts')
+                .update({
+                  status: 'ACTIVE',
+                  species: topSpecies || 'Wildlife',
+                  confidence: topConfidence,
+                  image_url: imageUrl,
+                })
+                .eq('id', ongoingRow.id)
+                .select('*')
+                .single();
+            }
+
+            if (updateRes.error) {
+              res.status(502).json({ detail: `Supabase alert update failed: ${updateRes.error.message}` });
+              return;
+            }
+
+            savedToDb = true;
+            alertId = String(updateRes.data.id);
+            lifecycleState = 'ACTIVE';
+            saveReason = isRecheck
+              ? 'Re-verified ongoing crossing — updated existing ACTIVE alert'
+              : 'Ongoing crossing refreshed — updated existing ACTIVE alert';
+            broadcastSse('alert_updated', updateRes.data);
+          } else {
+            let insertRes = await supabaseAdmin
+              .from('alerts')
+              .insert({
+                node_id: nodeId,
+                species: topSpecies || 'Wildlife',
+                confidence: topConfidence,
+                image_url: imageUrl,
+                latitude,
+                longitude,
+                battery_voltage: safeBattery,
+                status: 'ACTIVE',
+                last_verified_at: nowIso,
+                caution_until: null,
+              })
+              .select('*')
+              .single();
+
+            if (insertRes.error && isMissingLifecycleColumnError(insertRes.error)) {
+              insertRes = await supabaseAdmin
+                .from('alerts')
+                .insert({
+                  node_id: nodeId,
+                  species: topSpecies || 'Wildlife',
+                  confidence: topConfidence,
+                  image_url: imageUrl,
+                  latitude,
+                  longitude,
+                  battery_voltage: safeBattery,
+                  status: 'ACTIVE',
+                })
+                .select('*')
+                .single();
+            }
+
+            if (insertRes.error) {
+              res.status(502).json({ detail: `Supabase alert insert failed: ${insertRes.error.message}` });
+              return;
+            }
+
+            savedToDb = true;
+            alertId = String(insertRes.data.id);
+            lifecycleState = 'ACTIVE';
+            saveReason = 'Uploaded to wildlife-images bucket & logged new ACTIVE alert';
+            broadcastSse('alert_inserted', insertRes.data);
+          }
+        } else {
+          const captureId = crypto.randomUUID();
+          if (sessionCaptures.size >= 40) {
+            const oldestKey = sessionCaptures.keys().next().value;
+            if (oldestKey) sessionCaptures.delete(oldestKey);
+          }
+          sessionCaptures.set(captureId, { buffer: req.file.buffer, contentType: mimeType });
+          imageUrl = `/api/captures/${captureId}`;
+
+          const existingNode = sessionNodes.find((n) => n.id === nodeId);
+          if (existingNode) {
+            existingNode.last_seen = nowIso;
+            existingNode.battery_voltage = safeBattery;
+            existingNode.status = 'ONLINE';
+          } else {
+            sessionNodes.push({
+              id: nodeId,
+              name: `Roadside Edge Node ${nodeId}`,
+              latitude,
+              longitude,
+              battery_voltage: safeBattery,
+              status: 'ONLINE',
+              last_seen: nowIso,
+            });
+          }
+
+          const ongoingSession = sessionAlerts.find(
+            (a) => a.node_id === nodeId && (a.status === 'ACTIVE' || a.status === 'CAUTION')
+          );
+
+          if (ongoingSession) {
+            ongoingSession.status = 'ACTIVE';
+            ongoingSession.species = topSpecies || 'Wildlife';
+            ongoingSession.confidence = topConfidence;
+            ongoingSession.image_url = imageUrl;
+            ongoingSession.last_verified_at = nowIso;
+            ongoingSession.caution_until = null;
+            alertId = ongoingSession.id;
+            lifecycleState = 'ACTIVE';
+            saveReason = 'Updated ongoing ACTIVE alert in session memory (Supabase secrets not set)';
+            broadcastSse('alert_updated', ongoingSession);
+          } else {
+            const newAlert: AlertRecord = {
+              id: crypto.randomUUID(),
+              node_id: nodeId,
+              species: topSpecies || 'Wildlife',
+              confidence: topConfidence,
+              image_url: imageUrl,
+              latitude,
+              longitude,
+              battery_voltage: safeBattery,
+              status: 'ACTIVE',
+              last_verified_at: nowIso,
+              caution_until: null,
+              created_at: nowIso,
+            };
+            sessionAlerts.unshift(newAlert);
+            alertId = newAlert.id;
+            lifecycleState = 'ACTIVE';
+            saveReason = 'Stored in session memory only (Supabase server secrets not set)';
+            broadcastSse('alert_inserted', newAlert);
+          }
+        }
+      } else if (!alertTriggered && !dryRun) {
+        const nextCautionUntil = new Date(Date.now() + CAUTION_DURATION_SECONDS * 1000).toISOString();
+
+        if (supabaseAdmin) {
+          await supabaseAdmin
+            .from('nodes')
+            .update({ last_seen: nowIso, status: 'ONLINE' })
+            .eq('id', nodeId);
+
+          const { data: activeRows } = await supabaseAdmin
+            .from('alerts')
+            .select('id')
+            .eq('node_id', nodeId)
+            .eq('status', 'ACTIVE')
+            .order('created_at', { ascending: false });
+
+          if (activeRows && activeRows.length > 0) {
+            const activeIds = activeRows.map((row) => String(row.id));
+            let cautionRes = await supabaseAdmin
+              .from('alerts')
+              .update({
+                status: 'CAUTION',
+                caution_until: nextCautionUntil,
+                last_verified_at: nowIso,
+              })
+              .in('id', activeIds)
+              .select('*');
+
+            if (cautionRes.error && isMissingLifecycleColumnError(cautionRes.error)) {
+              cautionRes = await supabaseAdmin
+                .from('alerts')
+                .update({ status: 'CAUTION' })
+                .in('id', activeIds)
+                .select('*');
+            }
+
+            if (cautionRes.error) {
+              res.status(502).json({
+                detail: `Failed to transition alert to CAUTION (run the migration in supabase/schema.sql): ${cautionRes.error.message}`,
+              });
+              return;
+            }
+
+            const transitioned = cautionRes.data ?? [];
+            for (const row of transitioned) {
+              broadcastSse('alert_updated', row);
+            }
+            lifecycleState = 'CAUTION';
+            cautionSeconds = CAUTION_DURATION_SECONDS;
+            cautionUntil = nextCautionUntil;
+            savedToDb = true;
+            alertId = transitioned[0] ? String(transitioned[0].id) : activeIds[0];
+            saveReason = 'Animal left frame — transitioned ACTIVE alert to 60s CAUTION (GO SLOW) cooldown';
+          }
+        } else {
+          const activeSessions = sessionAlerts.filter(
+            (a) => a.node_id === nodeId && a.status === 'ACTIVE'
+          );
+          if (activeSessions.length > 0) {
+            for (const item of activeSessions) {
+              item.status = 'CAUTION';
+              item.caution_until = nextCautionUntil;
+              item.last_verified_at = nowIso;
+              broadcastSse('alert_updated', item);
+            }
+            lifecycleState = 'CAUTION';
+            cautionSeconds = CAUTION_DURATION_SECONDS;
+            cautionUntil = nextCautionUntil;
+            alertId = activeSessions[0].id;
+            saveReason = 'Animal left frame — transitioned ACTIVE alert to 60s CAUTION (session memory)';
+          }
+        }
+      }
+
+      const totalMs = Math.round(performance.now() - requestStartedAt);
+
+      res.json({
+        alert: alertTriggered,
+        state: lifecycleState,
+        caution_seconds: cautionSeconds,
+        caution_until: cautionUntil,
+        is_recheck: isRecheck,
+        alert_id: alertId,
+        species: topSpecies,
+        confidence: topConfidence,
+        latency_ms: inferenceMs,
+        inference_ms: inferenceMs,
+        total_ms: totalMs,
+        image_url: imageUrl,
+        saved_to_db: savedToDb,
+        save_reason: saveReason,
+        engine_used: 'gemini-vision',
+        model_used: visionRes.modelUsed,
+        predictions,
+      });
+    });
+  });
+
+  // GET /api/deliverables
+  app.get('/api/deliverables', (_req: Request, res: Response) => {
+    const files = DELIVERABLE_CATALOG.map((item) => {
+      const resolved = path.resolve(PROJECT_ROOT, item.relativePath);
+      if (!resolved.startsWith(PROJECT_ROOT + path.sep) || !fs.existsSync(resolved)) {
+        return {
+          id: item.id,
+          section: item.section,
+          filename: item.filename,
+          language: item.language,
+          summary: item.summary,
+          content: '',
+        };
+      }
+      return {
+        id: item.id,
+        section: item.section,
+        filename: item.filename,
+        language: item.language,
+        summary: item.summary,
+        content: fs.readFileSync(resolved, 'utf8'),
+      };
+    });
+    res.json({ files });
+  });
+
+  return app;
+}

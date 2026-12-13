@@ -1,0 +1,6 @@
+{
+  "name": "WildGuard — Smart Wildlife Road Safety System",
+  "description": "IoT-based wildlife road safety monitoring dashboard, AI model test lab, corridor map, and edge-to-cloud telemetry platform.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
