@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { LogOut, RefreshCw, Shield } from 'lucide-react';
+import { LogOut, Menu, RefreshCw, Shield, X } from 'lucide-react';
 import type {
   ActiveView,
   AuthUser,
@@ -33,6 +33,7 @@ export default function App() {
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
 
   const [activeView, setActiveView] = useState<ActiveView>('operations');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [nodes, setNodes] = useState<SensorNode[]>([]);
   const [alerts, setAlerts] = useState<WildlifeAlert[]>([]);
@@ -51,6 +52,7 @@ export default function App() {
     setAuthToken(null);
     setAuthUser(null);
     setActiveView('operations');
+    setMobileMenuOpen(false);
   }, []);
 
   const authHeaders = useCallback((): Record<string, string> => {
@@ -375,13 +377,16 @@ export default function App() {
 
   return (
     <div className="min-h-screen text-slate-100 flex flex-col">
-      {/* Clean 3-Zone Top Header Bar — All Role-Permitted Menus Visible Directly */}
-      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#060B10]/90 backdrop-blur-md">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-6">
+      {/* Clean 3-Zone Top Header Bar — Desktop Top Nav + Mobile Hamburger Menu */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#060B10]/95 backdrop-blur-md">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3 md:gap-6">
           {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
-            onClick={() => setActiveView('operations')}
+            onClick={() => {
+              setActiveView('operations');
+              setMobileMenuOpen(false);
+            }}
             className="inline-flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-md"
           >
             <span className="h-8 w-8 rounded-lg bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center">
@@ -392,10 +397,10 @@ export default function App() {
             </span>
           </button>
 
-          {/* Zone 2: Primary Navigation Links */}
+          {/* Zone 2: Primary Navigation Links (Desktop md+) */}
           <nav
             aria-label="Primary navigation"
-            className="flex items-center gap-1 sm:gap-6 overflow-x-auto no-scrollbar min-w-0"
+            className="hidden md:flex items-center gap-5 lg:gap-6 overflow-x-auto no-scrollbar min-w-0"
           >
             {visibleNavItems.map((item) => {
               const isActive = activeView === item.id;
@@ -404,7 +409,7 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveView(item.id)}
-                  className={`relative py-5 px-2 sm:px-1 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none ${
+                  className={`relative py-5 px-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none ${
                     isActive
                       ? 'text-slate-50'
                       : 'text-slate-400 hover:text-slate-100'
@@ -430,28 +435,99 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Sync Action + Sign Out */}
+          {/* Zone 3: Sync Action + Sign Out + Mobile Hamburger Toggle */}
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => fetchAllData(true)}
               disabled={refreshing}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              aria-label="Sync corridor data"
+              className="inline-flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-              Sync Corridor
+              <span className="hidden sm:inline">Sync Corridor</span>
             </button>
             <button
               type="button"
               onClick={handleSignOut}
               title={`Sign out (${authUser.name} · ${isAdmin ? 'Admin' : 'Civilian'})`}
               aria-label="Sign out"
-              className="p-2 rounded-lg border border-slate-800 bg-slate-900/70 hover:bg-slate-800 text-slate-400 hover:text-slate-100 transition-colors cursor-pointer shrink-0"
+              className="hidden md:inline-flex p-2 rounded-lg border border-slate-800 bg-slate-900/70 hover:bg-slate-800 text-slate-400 hover:text-slate-100 transition-colors cursor-pointer shrink-0"
             >
               <LogOut className="h-4 w-4" />
             </button>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              aria-expanded={mobileMenuOpen}
+              className="relative md:hidden inline-flex items-center justify-center p-2 rounded-lg border border-slate-700/80 bg-slate-900/80 hover:bg-slate-800 text-slate-200 transition-colors cursor-pointer shrink-0"
+            >
+              {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+              {!mobileMenuOpen && liveAttentionCount > 0 && (
+                <span
+                  className={`absolute -top-1 -right-1 h-2.5 w-2.5 rounded-full ${
+                    activeAlertCount > 0 ? 'bg-red-500' : 'bg-amber-400'
+                  }`}
+                />
+              )}
+            </button>
           </div>
         </div>
+
+        {/* Mobile Slide-Down Navigation Menu (< md) */}
+        {mobileMenuOpen && (
+          <div className="md:hidden border-t border-slate-800/80 bg-[#060B10] px-4 py-3 space-y-3">
+            <nav aria-label="Mobile navigation" className="flex flex-col gap-1">
+              {visibleNavItems.map((item) => {
+                const isActive = activeView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveView(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`w-full flex items-center justify-between px-3.5 py-3 rounded-lg text-sm font-medium text-left transition-colors cursor-pointer ${
+                      isActive
+                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                        : 'text-slate-300 hover:bg-slate-900 hover:text-slate-50 border border-transparent'
+                    }`}
+                  >
+                    <span>{item.label}</span>
+                    {item.id === 'operations' && liveAttentionCount > 0 && (
+                      <span
+                        className={`font-mono text-xs tabular-nums font-semibold ${
+                          activeAlertCount > 0 ? 'text-red-400' : 'text-amber-400'
+                        }`}
+                      >
+                        {liveAttentionCount} active
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="pt-2.5 border-t border-slate-800/80 flex items-center justify-between gap-3 px-1">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-200 truncate">{authUser.name}</p>
+                <p className="text-[11px] font-mono text-slate-400">
+                  {isAdmin ? 'Admin / Ranger' : 'Civilian / Driver'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700/80 bg-slate-900 text-xs font-medium text-slate-200 hover:text-white cursor-pointer shrink-0"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Sign Out
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
       <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 sm:py-8 max-w-[1440px] w-full mx-auto">

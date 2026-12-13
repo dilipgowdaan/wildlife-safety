@@ -40,7 +40,10 @@ Notifications.setNotificationHandler({
   }),
 });
 
-const API_BASE_URL = (process.env.EXPO_PUBLIC_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const DEFAULT_API_BASE_URL = 'https://wildlife-safety.vercel.app';
+const API_BASE_URL = (process.env.EXPO_PUBLIC_API_BASE_URL || DEFAULT_API_BASE_URL)
+  .trim()
+  .replace(/\/+$/, '');
 const SUPABASE_URL = (process.env.EXPO_PUBLIC_SUPABASE_URL || '').trim();
 const SUPABASE_ANON_KEY = (process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || '').trim();
 
@@ -328,13 +331,18 @@ export default function App() {
     }
   }, [authToken]);
 
-  // Initial load + Supabase Realtime subscription after sign-in
+  // Initial load + Supabase Realtime subscription (or 10s API polling fallback if Supabase env vars are unset)
   useEffect(() => {
     if (!authToken) return undefined;
     setLoading(true);
     fetchAlerts();
 
-    if (!supabase) return undefined;
+    if (!supabase) {
+      const pollId = setInterval(() => {
+        fetchAlerts();
+      }, 10000);
+      return () => clearInterval(pollId);
+    }
 
     const channel = supabase
       .channel('wildguard-mobile-alerts-realtime')
