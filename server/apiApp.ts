@@ -7,15 +7,19 @@ import multer from 'multer';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
 function resolveProjectRoot(): string {
   const fromCwd = process.cwd();
   if (fs.existsSync(path.join(fromCwd, 'supabase')) || fs.existsSync(path.join(fromCwd, 'firmware'))) {
     return fromCwd;
   }
-  return path.resolve(__dirname, '..');
+  try {
+    if (typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')) {
+      return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    }
+  } catch {
+    // Fallback to process.cwd() in bundled serverless environments
+  }
+  return fromCwd;
 }
 
 const PROJECT_ROOT = resolveProjectRoot();
@@ -91,11 +95,17 @@ const ADMIN_PASSWORD =
   cleanEnv(process.env.ADMIN_PASSWORD) || cleanEnv(process.env.DASHBOARD_PASSCODE);
 const ENV_SESSION_SECRET = cleanEnv(process.env.SESSION_SECRET);
 
-// Session signing key: explicit SESSION_SECRET -> HMAC derived from ADMIN_PASSWORD -> per-process random 32 bytes
+// Session signing key: explicit SESSION_SECRET -> derived from ADMIN_PASSWORD -> derived from SUPABASE_SERVICE_ROLE_KEY -> per-process random 32 bytes
+// Using server-only secrets ensures all Vercel serverless instances verify each other's issued Bearer tokens.
 const SESSION_SIGNING_KEY: Buffer = ENV_SESSION_SECRET
   ? Buffer.from(ENV_SESSION_SECRET, 'utf8')
   : ADMIN_PASSWORD
   ? crypto.createHmac('sha256', 'wildguard-session-signing-v2').update(ADMIN_PASSWORD).digest()
+  : SUPABASE_SERVICE_ROLE_KEY
+  ? crypto
+      .createHmac('sha256', 'wildguard-session-signing-v2')
+      .update(SUPABASE_SERVICE_ROLE_KEY)
+      .digest()
   : crypto.randomBytes(32);
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -240,16 +250,21 @@ const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'ima
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const CAUTION_DURATION_SECONDS = 60;
 
-const geminiAi = GEMINI_API_KEY
-  ? new GoogleGenAI({
+let geminiAi: GoogleGenAI | null = null;
+if (GEMINI_API_KEY) {
+  try {
+    geminiAi = new GoogleGenAI({
       apiKey: GEMINI_API_KEY,
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
         },
       },
-    })
-  : null;
+    });
+  } catch {
+    geminiAi = null;
+  }
+}
 
 const ANIMAL_DETECTION_SYSTEM_INSTRUCTION =
   'Detect all wild or domestic animals in this roadside image. ' +
@@ -528,12 +543,16 @@ async function callGeminiVisionDetector(
   };
 }
 
-const supabaseAdmin: SupabaseClient | null =
-  SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
-    ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      })
-    : null;
+let supabaseAdmin: SupabaseClient | null = null;
+if (SUPABASE_URL && /^https?:\/\//i.test(SUPABASE_URL) && SUPABASE_SERVICE_ROLE_KEY) {
+  try {
+    supabaseAdmin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+  } catch {
+    supabaseAdmin = null;
+  }
+}
 
 function isMissingLifecycleColumnError(error: { code?: string; message?: string } | null): boolean {
   if (!error) return false;
@@ -751,21 +770,35 @@ export function createApiApp(): Express {
     return sessionUsersStore.find((u) => u.username.toLowerCase() === targetLower) || null;
   }
 
-  async function hasAnyAdminAccount(): Promise<boolean> {
-    if (ADMIN_PASSWORD) return true;
-    if (sessionUsersStore.some((u) => u.role === 'ADMIN')) return true;
-
-    if (supabaseAdmin) {
+  async function checkUsersTableStatus(): Promise<{ hasAdmin: boolean; usersTableReady: boolean }> {
+    let hasAdmin = Boolean(ADMIN_PASSWORD) || sessionUsersStore.some((u) => u.role === 'ADMIN');
+    if (!supabaseAdmin) {
+      return { hasAdmin, usersTableReady: false };
+    }
+    try {
       const { data, error } = await supabaseAdmin
         .from('app_users')
         .select('id')
         .eq('role', 'ADMIN')
         .limit(1);
-      if (!error && data && data.length > 0) {
-        return true;
+      if (error) {
+        if (isMissingUsersTableError(error)) {
+          return { hasAdmin, usersTableReady: false };
+        }
+        return { hasAdmin, usersTableReady: true };
       }
+      if (data && data.length > 0) {
+        hasAdmin = true;
+      }
+      return { hasAdmin, usersTableReady: true };
+    } catch {
+      return { hasAdmin, usersTableReady: false };
     }
-    return false;
+  }
+
+  async function hasAnyAdminAccount(): Promise<boolean> {
+    const status = await checkUsersTableStatus();
+    return status.hasAdmin;
   }
 
   async function createStoredUser(input: {
@@ -773,7 +806,7 @@ export function createApiApp(): Express {
     fullName: string;
     password: string;
     role: UserRole;
-  }): Promise<{ ok: true; user: StoredUserRecord } | { ok: false; status: number; error: string }> {
+  }): Promise<{ ok: true; user: StoredUserRecord; persistedToDb: boolean } | { ok: false; status: number; error: string }> {
     const existing = await findUserByUsername(input.username);
     if (existing) {
       return { ok: false, status: 409, error: `Username "${input.username}" is already taken.` };
@@ -797,7 +830,7 @@ export function createApiApp(): Express {
         .single();
 
       if (!error && data) {
-        return { ok: true, user: data as StoredUserRecord };
+        return { ok: true, user: data as StoredUserRecord, persistedToDb: true };
       }
       if (error && !isMissingUsersTableError(error)) {
         if (error.code === '23505') {
@@ -817,114 +850,134 @@ export function createApiApp(): Express {
       created_at: nowIso,
     };
     sessionUsersStore.push(record);
-    return { ok: true, user: record };
+    return { ok: true, user: record, persistedToDb: false };
   }
 
   // GET /api/auth/status
   app.get('/api/auth/status', async (_req: Request, res: Response) => {
-    const adminReady = await hasAnyAdminAccount();
-    res.json({
-      needsAdminSetup: !adminReady,
-      adminUsername: ADMIN_USERNAME,
-      configuredViaEnv: Boolean(ADMIN_PASSWORD),
-    });
+    try {
+      const { hasAdmin, usersTableReady } = await checkUsersTableStatus();
+      res.json({
+        needsAdminSetup: !hasAdmin,
+        adminUsername: ADMIN_USERNAME,
+        configuredViaEnv: Boolean(ADMIN_PASSWORD),
+        supabaseConfigured: Boolean(supabaseAdmin),
+        usersTableReady,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to check authentication status.',
+      });
+    }
   });
 
   // POST /api/auth/setup (One-time bootstrap for initial Admin account when ADMIN_PASSWORD env is unset)
   app.post('/api/auth/setup', async (req: Request, res: Response) => {
-    if (await hasAnyAdminAccount()) {
-      res.status(409).json({
-        error: 'An Admin account is already configured. Please sign in instead.',
+    try {
+      if (await hasAnyAdminAccount()) {
+        res.status(409).json({
+          error: 'An Admin account is already configured. Please sign in instead.',
+        });
+        return;
+      }
+
+      const username = String(req.body?.username || ADMIN_USERNAME).trim();
+      const fullName = String(req.body?.full_name || req.body?.name || 'Lead Ranger Admin').trim().slice(0, 80);
+      const password = String(req.body?.password || req.body?.passcode || '');
+
+      if (!USERNAME_REGEX.test(username)) {
+        res.status(400).json({ error: 'Username must be 3–32 characters (letters, numbers, ., _, -).' });
+        return;
+      }
+      if (password.length < 6 || password.length > 128) {
+        res.status(400).json({ error: 'Choose an Admin password between 6 and 128 characters.' });
+        return;
+      }
+
+      const created = await createStoredUser({
+        username,
+        fullName: fullName || 'Lead Ranger Admin',
+        password,
+        role: 'ADMIN',
       });
-      return;
+
+      if (!created.ok) {
+        res.status(created.status).json({ error: created.error });
+        return;
+      }
+
+      const sessionUser: SessionUser = {
+        id: created.user.id,
+        username: created.user.username,
+        name: created.user.full_name,
+        role: 'ADMIN',
+      };
+      const token = issueSessionToken(sessionUser);
+      res.status(201).json({ token, user: sessionUser, persisted_to_db: created.persistedToDb });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to initialize Admin account.',
+      });
     }
-
-    const username = String(req.body?.username || ADMIN_USERNAME).trim();
-    const fullName = String(req.body?.full_name || req.body?.name || 'Lead Ranger Admin').trim().slice(0, 80);
-    const password = String(req.body?.password || req.body?.passcode || '');
-
-    if (!USERNAME_REGEX.test(username)) {
-      res.status(400).json({ error: 'Username must be 3–32 characters (letters, numbers, ., _, -).' });
-      return;
-    }
-    if (password.length < 6 || password.length > 128) {
-      res.status(400).json({ error: 'Choose an Admin password between 6 and 128 characters.' });
-      return;
-    }
-
-    const created = await createStoredUser({
-      username,
-      fullName: fullName || 'Lead Ranger Admin',
-      password,
-      role: 'ADMIN',
-    });
-
-    if (!created.ok) {
-      res.status(created.status).json({ error: created.error });
-      return;
-    }
-
-    const sessionUser: SessionUser = {
-      id: created.user.id,
-      username: created.user.username,
-      name: created.user.full_name,
-      role: 'ADMIN',
-    };
-    const token = issueSessionToken(sessionUser);
-    res.status(201).json({ token, user: sessionUser });
   });
 
   // POST /api/auth/register (Public account creation — creates CIVILIAN / Driver accounts)
   app.post('/api/auth/register', async (req: Request, res: Response) => {
-    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
-    if (!checkLoginRateLimit(clientIp)) {
-      res.status(429).json({ error: 'Too many requests. Wait a few minutes and try again.' });
-      return;
-    }
+    try {
+      const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
+      if (!checkLoginRateLimit(clientIp)) {
+        res.status(429).json({ error: 'Too many requests. Wait a few minutes and try again.' });
+        return;
+      }
 
-    const username = String(req.body?.username || '').trim();
-    const fullName = String(req.body?.full_name || req.body?.name || '').trim().slice(0, 80);
-    const password = String(req.body?.password || '');
+      const username = String(req.body?.username || '').trim();
+      const fullName = String(req.body?.full_name || req.body?.name || '').trim().slice(0, 80);
+      const password = String(req.body?.password || '');
 
-    if (!USERNAME_REGEX.test(username)) {
-      res.status(400).json({
-        error: 'Username must be 3–32 characters using letters, numbers, dots, hyphens, or underscores.',
+      if (!USERNAME_REGEX.test(username)) {
+        res.status(400).json({
+          error: 'Username must be 3–32 characters using letters, numbers, dots, hyphens, or underscores.',
+        });
+        return;
+      }
+      if (username.toLowerCase() === ADMIN_USERNAME.toLowerCase()) {
+        res.status(409).json({ error: `Username "${ADMIN_USERNAME}" is reserved for the Ranger Administrator.` });
+        return;
+      }
+      if (fullName.length < 2) {
+        res.status(400).json({ error: 'Please enter your full name.' });
+        return;
+      }
+      if (password.length < 6 || password.length > 128) {
+        res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+        return;
+      }
+
+      const created = await createStoredUser({
+        username,
+        fullName,
+        password,
+        role: 'CIVILIAN',
       });
-      return;
-    }
-    if (username.toLowerCase() === ADMIN_USERNAME.toLowerCase()) {
-      res.status(409).json({ error: `Username "${ADMIN_USERNAME}" is reserved for the Ranger Administrator.` });
-      return;
-    }
-    if (fullName.length < 2) {
-      res.status(400).json({ error: 'Please enter your full name.' });
-      return;
-    }
-    if (password.length < 6 || password.length > 128) {
-      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
-      return;
-    }
 
-    const created = await createStoredUser({
-      username,
-      fullName,
-      password,
-      role: 'CIVILIAN',
-    });
+      if (!created.ok) {
+        res.status(created.status).json({ error: created.error });
+        return;
+      }
 
-    if (!created.ok) {
-      res.status(created.status).json({ error: created.error });
-      return;
+      const sessionUser: SessionUser = {
+        id: created.user.id,
+        username: created.user.username,
+        name: created.user.full_name,
+        role: 'CIVILIAN',
+      };
+      const token = issueSessionToken(sessionUser);
+      res.status(201).json({ token, user: sessionUser, persisted_to_db: created.persistedToDb });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to register account right now.',
+      });
     }
-
-    const sessionUser: SessionUser = {
-      id: created.user.id,
-      username: created.user.username,
-      name: created.user.full_name,
-      role: 'CIVILIAN',
-    };
-    const token = issueSessionToken(sessionUser);
-    res.status(201).json({ token, user: sessionUser });
   });
 
   // POST /api/auth/login (Works for both Admin/Ranger and Civilian accounts)
@@ -1010,97 +1063,110 @@ export function createApiApp(): Express {
 
   // GET /api/auth/users (Admin-only account directory)
   app.get('/api/auth/users', requireAdminAuth, async (_req: Request, res: Response) => {
-    const accounts: Array<{
-      id: string;
-      username: string;
-      full_name: string;
-      role: UserRole;
-      created_at: string;
-    }> = [];
+    try {
+      const accounts: Array<{
+        id: string;
+        username: string;
+        full_name: string;
+        role: UserRole;
+        created_at: string;
+      }> = [];
 
-    if (ADMIN_PASSWORD) {
-      accounts.push({
-        id: 'env-admin',
-        username: ADMIN_USERNAME,
-        full_name: 'Ranger Admin (Environment)',
-        role: 'ADMIN',
-        created_at: new Date().toISOString(),
-      });
-    }
-
-    if (supabaseAdmin) {
-      const { data, error } = await supabaseAdmin
-        .from('app_users')
-        .select('id, username, full_name, role, created_at')
-        .order('created_at', { ascending: false })
-        .limit(100);
-
-      if (!error && data) {
-        for (const row of data) {
-          if (!accounts.some((a) => a.username.toLowerCase() === String(row.username).toLowerCase())) {
-            accounts.push({
-              id: String(row.id),
-              username: String(row.username),
-              full_name: String(row.full_name),
-              role: row.role === 'ADMIN' ? 'ADMIN' : 'CIVILIAN',
-              created_at: String(row.created_at),
-            });
-          }
-        }
-        res.json({ users: accounts });
-        return;
-      }
-    }
-
-    for (const row of sessionUsersStore) {
-      if (!accounts.some((a) => a.username.toLowerCase() === row.username.toLowerCase())) {
+      if (ADMIN_PASSWORD) {
         accounts.push({
-          id: row.id,
-          username: row.username,
-          full_name: row.full_name,
-          role: row.role,
-          created_at: row.created_at,
+          id: 'env-admin',
+          username: ADMIN_USERNAME,
+          full_name: 'Ranger Admin (Environment)',
+          role: 'ADMIN',
+          created_at: new Date().toISOString(),
         });
       }
+
+      if (supabaseAdmin) {
+        const { data, error } = await supabaseAdmin
+          .from('app_users')
+          .select('id, username, full_name, role, created_at')
+          .order('created_at', { ascending: false })
+          .limit(100);
+
+        if (!error && data) {
+          for (const row of data) {
+            if (!accounts.some((a) => a.username.toLowerCase() === String(row.username).toLowerCase())) {
+              accounts.push({
+                id: String(row.id),
+                username: String(row.username),
+                full_name: String(row.full_name),
+                role: row.role === 'ADMIN' ? 'ADMIN' : 'CIVILIAN',
+                created_at: String(row.created_at),
+              });
+            }
+          }
+          res.json({ users: accounts });
+          return;
+        }
+      }
+
+      for (const row of sessionUsersStore) {
+        if (!accounts.some((a) => a.username.toLowerCase() === row.username.toLowerCase())) {
+          accounts.push({
+            id: row.id,
+            username: row.username,
+            full_name: row.full_name,
+            role: row.role,
+            created_at: row.created_at,
+          });
+        }
+      }
+      res.json({ users: accounts });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load user directory.',
+      });
     }
-    res.json({ users: accounts });
   });
 
   // POST /api/auth/admin/create-user (Admin-only creation of Ranger/Admin or Civilian accounts)
   app.post('/api/auth/admin/create-user', requireAdminAuth, async (req: Request, res: Response) => {
-    const username = String(req.body?.username || '').trim();
-    const fullName = String(req.body?.full_name || '').trim().slice(0, 80);
-    const password = String(req.body?.password || '');
-    const role: UserRole = req.body?.role === 'ADMIN' ? 'ADMIN' : 'CIVILIAN';
+    try {
+      const username = String(req.body?.username || '').trim();
+      const fullName = String(req.body?.full_name || '').trim().slice(0, 80);
+      const password = String(req.body?.password || '');
+      const role: UserRole = req.body?.role === 'ADMIN' ? 'ADMIN' : 'CIVILIAN';
 
-    if (!USERNAME_REGEX.test(username)) {
-      res.status(400).json({ error: 'Username must be 3–32 characters (letters, numbers, ., _, -).' });
-      return;
-    }
-    if (fullName.length < 2) {
-      res.status(400).json({ error: 'Enter the account holder full name.' });
-      return;
-    }
-    if (password.length < 6 || password.length > 128) {
-      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
-      return;
-    }
+      if (!USERNAME_REGEX.test(username)) {
+        res.status(400).json({ error: 'Username must be 3–32 characters (letters, numbers, ., _, -).' });
+        return;
+      }
+      if (fullName.length < 2) {
+        res.status(400).json({ error: 'Enter the account holder full name.' });
+        return;
+      }
+      if (password.length < 6 || password.length > 128) {
+        res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+        return;
+      }
 
-    const created = await createStoredUser({ username, fullName, password, role });
-    if (!created.ok) {
-      res.status(created.status).json({ error: created.error });
-      return;
-    }
+      const created = await createStoredUser({ username, fullName, password, role });
+      if (!created.ok) {
+        res.status(created.status).json({ error: created.error });
+        return;
+      }
 
-    res.status(201).json({
-      user: {
-        id: created.user.id,
-        username: created.user.username,
-        full_name: created.user.full_name,
-        role: created.user.role,
-        created_at: created.user.created_at,
-      },
-    });
+      res.status(201).json({
+        user: {
+          id: created.user.id,
+          username: created.user.username,
+          full_name: created.user.full_name,
+          role: created.user.role,
+          created_at: created.user.created_at,
+        },
+        persisted_to_db: created.persistedToDb,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to create user account.',
+      });
+    }
   });
 
   // GET /api/health
@@ -1909,6 +1975,14 @@ export function createApiApp(): Express {
       };
     });
     res.json({ files });
+  });
+
+  // Express error middleware so unexpected failures return structured JSON instead of crashing the runtime
+  app.use((err: unknown, _req: Request, res: Response, _next: express.NextFunction) => {
+    const message = err instanceof Error ? err.message : 'Unexpected server error.';
+    if (!res.headersSent) {
+      res.status(500).json({ error: message });
+    }
   });
 
   return app;

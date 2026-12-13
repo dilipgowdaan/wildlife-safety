@@ -24,6 +24,7 @@ export default function LoginView({ onAuthenticated }: LoginViewProps) {
   const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
   const [adminUsername, setAdminUsername] = useState('Admin');
   const [configuredViaEnv, setConfiguredViaEnv] = useState(false);
+  const [missingUsersTable, setMissingUsersTable] = useState(false);
   const [mode, setMode] = useState<AuthMode>('login');
 
   const [username, setUsername] = useState('');
@@ -41,13 +42,21 @@ export default function LoginView({ onAuthenticated }: LoginViewProps) {
       .then((res) =>
         res.ok
           ? res.json()
-          : { needsAdminSetup: false, adminUsername: 'Admin', configuredViaEnv: false }
+          : {
+              needsAdminSetup: false,
+              adminUsername: 'Admin',
+              configuredViaEnv: false,
+              supabaseConfigured: false,
+              usersTableReady: true,
+            }
       )
       .then(
         (data: {
           needsAdminSetup?: boolean;
           adminUsername?: string;
           configuredViaEnv?: boolean;
+          supabaseConfigured?: boolean;
+          usersTableReady?: boolean;
         }) => {
           if (!active) return;
           const needsSetup = Boolean(data.needsAdminSetup);
@@ -55,6 +64,7 @@ export default function LoginView({ onAuthenticated }: LoginViewProps) {
           setNeedsAdminSetup(needsSetup);
           setAdminUsername(defaultAdmin);
           setConfiguredViaEnv(Boolean(data.configuredViaEnv));
+          setMissingUsersTable(Boolean(data.supabaseConfigured) && data.usersTableReady === false);
           if (needsSetup) {
             setMode('setup');
             setUsername(defaultAdmin);
@@ -471,6 +481,15 @@ export default function LoginView({ onAuthenticated }: LoginViewProps) {
                   <ArrowRight className="h-4 w-4" />
                 </button>
               </form>
+
+              {missingUsersTable && (
+                <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-[11px] text-amber-200 leading-relaxed">
+                  Database table <code className="font-mono text-amber-100">public.app_users</code>{' '}
+                  was not found in Supabase yet. Run Section 8 of{' '}
+                  <code className="font-mono text-amber-100">supabase/schema.sql</code> in your
+                  Supabase SQL Editor so created usernames and accounts persist permanently.
+                </div>
+              )}
 
               {mode === 'setup' && !configuredViaEnv && (
                 <p className="text-[11px] text-slate-400 leading-relaxed pt-1 border-t border-slate-800/70">
