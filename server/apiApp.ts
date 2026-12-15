@@ -1,28 +1,8 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import express, { type Express, type Request, type Response } from 'express';
 import multer from 'multer';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-
-function resolveProjectRoot(): string {
-  const fromCwd = process.cwd();
-  if (fs.existsSync(path.join(fromCwd, 'supabase')) || fs.existsSync(path.join(fromCwd, 'firmware'))) {
-    return fromCwd;
-  }
-  try {
-    if (typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')) {
-      return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    }
-  } catch {
-    // Fallback to process.cwd() in bundled serverless environments
-  }
-  return fromCwd;
-}
-
-const PROJECT_ROOT = resolveProjectRoot();
 
 function cleanEnv(raw: string | undefined): string {
   return (raw || '').trim().replace(/^["']|["']$/g, '').trim();
@@ -64,6 +44,12 @@ interface NodeRecord {
   battery_voltage: number;
   status: 'ONLINE' | 'OFFLINE' | 'MAINTENANCE';
   last_seen: string;
+  wifi_rssi: number;
+  flash_enabled: boolean;
+  live_stream_enabled: boolean;
+  latest_frame_base64?: string | null;
+  latest_frame_at?: string | null;
+  is_virtual?: boolean;
 }
 
 interface AlertRecord {
@@ -94,6 +80,12 @@ const ADMIN_USERNAME = cleanEnv(process.env.ADMIN_USERNAME) || 'Admin';
 const ADMIN_PASSWORD =
   cleanEnv(process.env.ADMIN_PASSWORD) || cleanEnv(process.env.DASHBOARD_PASSCODE);
 const ENV_SESSION_SECRET = cleanEnv(process.env.SESSION_SECRET);
+const NODE_API_KEY = cleanEnv(process.env.NODE_API_KEY) || 'wg-node-secret-2026';
+const NODE_OFFLINE_THRESHOLD_SECONDS = 130;
+const NODE_OFFLINE_THRESHOLD_MS = NODE_OFFLINE_THRESHOLD_SECONDS * 1000;
+const DEFAULT_CONFIDENCE_THRESHOLD = 0.75;
+const MAX_STREAM_FRAME_BYTES = 2 * 1024 * 1024;
+const VIRTUAL_NODE_IDS = new Set(['NODE-02']);
 
 // Session signing key: explicit SESSION_SECRET -> derived from ADMIN_PASSWORD -> derived from SUPABASE_SERVICE_ROLE_KEY -> per-process random 32 bytes
 // Using server-only secrets ensures all Vercel serverless instances verify each other's issued Bearer tokens.
@@ -225,6 +217,32 @@ function requireAdminAuth(req: Request, res: Response, next: () => void): void {
   }
   if (user.role !== 'ADMIN') {
     res.status(403).json({ error: 'Ranger / Admin access required for this action.' });
+    return;
+  }
+  next();
+}
+
+function requireAuthenticatedSession(req: Request, res: Response, next: () => void): void {
+  const token = extractBearerToken(req);
+  const user = token ? verifySessionToken(token) : null;
+  if (!user) {
+    res.status(401).json({ error: 'Authentication required. Please sign in to WildGuard.' });
+    return;
+  }
+  next();
+}
+
+function verifyNodeKey(req: Request): boolean {
+  const provided = String(req.headers['x-node-key'] || '').trim();
+  if (!provided) return false;
+  return timingSafeCompareStrings(provided, NODE_API_KEY);
+}
+
+function requireNodeKey(req: Request, res: Response, next: () => void): void {
+  if (!verifyNodeKey(req)) {
+    res.status(401).json({
+      error: 'Unauthorized hardware device. Missing or invalid X-Node-Key header.',
+    });
     return;
   }
   next();
@@ -565,6 +583,20 @@ function isMissingLifecycleColumnError(error: { code?: string; message?: string 
   );
 }
 
+function isMissingNodeFeatureColumnError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    error.code === '42703' ||
+    error.code === 'PGRST204' ||
+    msg.includes('wifi_rssi') ||
+    msg.includes('flash_enabled') ||
+    msg.includes('live_stream_enabled') ||
+    msg.includes('latest_frame_base64') ||
+    msg.includes('latest_frame_at')
+  );
+}
+
 const sessionNodes: NodeRecord[] = [
   {
     id: 'NODE-01',
@@ -574,6 +606,11 @@ const sessionNodes: NodeRecord[] = [
     battery_voltage: 12.84,
     status: 'ONLINE',
     last_seen: new Date().toISOString(),
+    wifi_rssi: -58,
+    flash_enabled: false,
+    live_stream_enabled: false,
+    latest_frame_base64: null,
+    latest_frame_at: null,
   },
   {
     id: 'NODE-02',
@@ -583,8 +620,17 @@ const sessionNodes: NodeRecord[] = [
     battery_voltage: 12.52,
     status: 'ONLINE',
     last_seen: new Date().toISOString(),
+    wifi_rssi: -64,
+    flash_enabled: false,
+    live_stream_enabled: false,
+    latest_frame_base64: null,
+    latest_frame_at: null,
   },
 ];
+
+// Lightweight in-memory mirror for live stream frames & node settings when DB migration hasn't run yet
+const nodeSettingsCache = new Map<string, { flash_enabled: boolean; live_stream_enabled: boolean }>();
+const nodeStreamFrameCache = new Map<string, { image_base64: string; updated_at: string }>();
 
 const sessionAlerts: AlertRecord[] = [];
 const sessionCaptures = new Map<string, { buffer: Buffer; contentType: string }>();
@@ -614,6 +660,19 @@ const upload = multer({
   },
 });
 
+const streamUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_STREAM_FRAME_BYTES, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    const mime = (file.mimetype || '').toLowerCase();
+    if (ALLOWED_MIME_TYPES.has(mime)) {
+      cb(null, true);
+    } else {
+      cb(new Error(`Unsupported stream frame type '${mime}'. Use JPEG.`));
+    }
+  },
+});
+
 function extractSupabaseStoragePath(imageUrl: string): string | null {
   if (!SUPABASE_URL || !imageUrl) return null;
   const prefix = `${SUPABASE_URL}/storage/v1/object/public/${STORAGE_BUCKET}/`;
@@ -623,118 +682,22 @@ function extractSupabaseStoragePath(imageUrl: string): string | null {
   return rawPath;
 }
 
-const DELIVERABLE_CATALOG = [
-  {
-    id: 'test-esp32-devkit',
-    section: 'Bench Test — ESP32-CAM + DevKit V1',
-    filename: 'firmware/test_esp32_devkit_v1/test_esp32_devkit_v1.ino',
-    language: 'cpp',
-    relativePath: path.join('firmware', 'test_esp32_devkit_v1', 'test_esp32_devkit_v1.ino'),
-    summary:
-      '3-wire bench test for ESP32 DevKit V1: type "c" or press BOOT button to trigger ESP32-CAM and view detected species + photo URL in Serial Monitor.',
-  },
-  {
-    id: 'test-esp32-cam',
-    section: 'Bench Test — ESP32-CAM + DevKit V1',
-    filename: 'firmware/test_esp32_cam/test_esp32_cam.ino',
-    language: 'cpp',
-    relativePath: path.join('firmware', 'test_esp32_cam', 'test_esp32_cam.ino'),
-    summary:
-      '3-wire bench test for AI-Thinker ESP32-CAM (UART on GPIO 14/15): captures VGA JPEG, uploads to WildGuard /api/detect, prints JSON to Serial Monitor, and updates the webpage live.',
-  },
-  {
-    id: 'supabase-schema',
-    section: '1. Supabase SQL Schema & Storage Policies',
-    filename: 'supabase/schema.sql',
-    language: 'sql',
-    relativePath: path.join('supabase', 'schema.sql'),
-    summary:
-      'PostgreSQL tables (nodes, alerts with CAUTION/last_verified_at/caution_until + safe ALTER TABLE migration), RLS policies, wildlife-images bucket, and Realtime.',
-  },
-  {
-    id: 'fastapi-index',
-    section: '2. Python FastAPI Backend',
-    filename: 'backend/api/index.py',
-    language: 'python',
-    relativePath: path.join('backend', 'api', 'index.py'),
-    summary:
-      'Vercel-serverless FastAPI backend with /api/health, /api/detect (Gemini Vision + 20s recheck deduplication + 60s CAUTION), /api/nodes/{node_id}/clear, and /api/alerts/{id} delete.',
-  },
-  {
-    id: 'fastapi-requirements',
-    section: '2. Python FastAPI Backend',
-    filename: 'backend/requirements.txt',
-    language: 'text',
-    relativePath: path.join('backend', 'requirements.txt'),
-    summary: 'Lightweight Python dependencies for fast Vercel serverless cold starts.',
-  },
-  {
-    id: 'fastapi-vercel',
-    section: '2. Python FastAPI Backend',
-    filename: 'backend/vercel.json',
-    language: 'json',
-    relativePath: path.join('backend', 'vercel.json'),
-    summary: 'Vercel Python serverless routing configuration mapping /api/* to api/index.py.',
-  },
-  {
-    id: 'fastapi-env',
-    section: '2. Python FastAPI Backend',
-    filename: 'backend/.env.example',
-    language: 'bash',
-    relativePath: path.join('backend', '.env.example'),
-    summary: 'Environment variable template for Gemini Vision (GEMINI_API_KEY) and Supabase server secrets.',
-  },
-  {
-    id: 'esp32-devkit',
-    section: '3. ESP32 DevKit V1 Arduino Firmware',
-    filename: 'firmware/esp32_devkit_v1/esp32_devkit_v1.ino',
-    language: 'cpp',
-    relativePath: path.join('firmware', 'esp32_devkit_v1', 'esp32_devkit_v1.ino'),
-    summary:
-      'Non-blocking 4-state machine (SAFE, SCANNING, ACTIVE_ALERT with 20s RECHECK loop, CAUTION_SLOW 60s GO SLOW countdown + CLEAR_NODE), PIR+HC-SR04 fusion, LCD, LEDs, and buzzer.',
-  },
-  {
-    id: 'esp32-cam',
-    section: '4. ESP32-CAM Arduino Firmware',
-    filename: 'firmware/esp32_cam/esp32_cam.ino',
-    language: 'cpp',
-    relativePath: path.join('firmware', 'esp32_cam', 'esp32_cam.ino'),
-    summary:
-      'AI-Thinker ESP32-CAM handling CAPTURE (is_recheck=false), RECHECK (is_recheck=true), and CLEAR_NODE (/api/nodes/{node_id}/clear) over UART.',
-  },
-  {
-    id: 'expo-app',
-    section: '6. Expo Android App',
-    filename: 'mobile/App.js',
-    language: 'javascript',
-    relativePath: path.join('mobile', 'App.js'),
-    summary:
-      'Dual-mode React Native + Expo app for both Civilians (drivers/commuters) and Admins (rangers) with Login, Create Account, Supabase Realtime, GO SLOW countdowns, and Maps deep links.',
-  },
-  {
-    id: 'expo-package',
-    section: '6. Expo Android App',
-    filename: 'mobile/package.json',
-    language: 'json',
-    relativePath: path.join('mobile', 'package.json'),
-    summary: 'Expo SDK 52 and Supabase dependencies for the Ranger Companion app.',
-  },
-] as const;
-
 export function createApiApp(): Express {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
   app.use('/api', (req: Request, res: Response, next) => {
-    // Keep wildcard CORS strictly off authentication & protected mutation endpoints
+    // Keep wildcard CORS strictly off authentication, user-session stream viewing, & protected mutation endpoints
     const isAuthOrProtected =
       req.path.startsWith('/auth') ||
-      (req.path.startsWith('/alerts') && req.method !== 'GET');
+      (req.path.startsWith('/alerts') && req.method !== 'GET') ||
+      (req.path.endsWith('/settings') && req.method === 'PATCH') ||
+      (req.path.endsWith('/stream-frame') && req.method === 'GET');
 
     if (!isAuthOrProtected) {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Node-Key, X-Lab-Mode, Authorization');
     } else {
       res.setHeader('Vary', 'Origin');
     }
@@ -1231,22 +1194,455 @@ export function createApiApp(): Express {
     });
   });
 
-  // GET /api/nodes
-  app.get('/api/nodes', async (_req: Request, res: Response) => {
+  async function getNodeFlags(nodeId: string): Promise<{ flash_enabled: boolean; live_stream: boolean }> {
+    const cached = nodeSettingsCache.get(nodeId);
     if (supabaseAdmin) {
       const { data, error } = await supabaseAdmin
         .from('nodes')
-        .select('*')
+        .select('flash_enabled, live_stream_enabled')
+        .eq('id', nodeId)
+        .maybeSingle();
+      if (!error && data) {
+        const flags = {
+          flash_enabled: Boolean((data as Record<string, unknown>).flash_enabled),
+          live_stream: Boolean((data as Record<string, unknown>).live_stream_enabled),
+        };
+        nodeSettingsCache.set(nodeId, {
+          flash_enabled: flags.flash_enabled,
+          live_stream_enabled: flags.live_stream,
+        });
+        return flags;
+      }
+    }
+    if (cached) {
+      return { flash_enabled: cached.flash_enabled, live_stream: cached.live_stream_enabled };
+    }
+    const localNode = sessionNodes.find((n) => n.id === nodeId);
+    return {
+      flash_enabled: Boolean(localNode?.flash_enabled),
+      live_stream: Boolean(localNode?.live_stream_enabled),
+    };
+  }
+
+  async function applyDeadNodeCheck(rawNodes: Array<Record<string, unknown>>, persistToDb: boolean): Promise<NodeRecord[]> {
+    const nowMs = Date.now();
+    const staleIds: string[] = [];
+    const normalized: NodeRecord[] = rawNodes.map((row) => {
+      const id = String(row.id || '');
+      const isVirtual = VIRTUAL_NODE_IDS.has(id);
+      const cachedSettings = nodeSettingsCache.get(id);
+      const flashEnabled =
+        typeof row.flash_enabled === 'boolean'
+          ? row.flash_enabled
+          : Boolean(cachedSettings?.flash_enabled);
+      const liveStreamEnabled =
+        typeof row.live_stream_enabled === 'boolean'
+          ? row.live_stream_enabled
+          : Boolean(cachedSettings?.live_stream_enabled);
+
+      if (isVirtual) {
+        // Virtual simulator node stays continuously online with realistic rolling heartbeat & Wi-Fi RSSI
+        const simAgeSec = (Math.floor(nowMs / 1000) % 45) + 5;
+        const simLastSeen = new Date(nowMs - simAgeSec * 1000).toISOString();
+        const simRssi = -63 + ((Math.floor(nowMs / 15000) % 5) - 2);
+        return {
+          id,
+          name: String(row.name || `Roadside Edge Node ${id}`),
+          latitude: Number(row.latitude ?? 12.7852),
+          longitude: Number(row.longitude ?? 77.5914),
+          battery_voltage: Number(row.battery_voltage ?? 12.52),
+          status: 'ONLINE',
+          last_seen: simLastSeen,
+          wifi_rssi: simRssi,
+          flash_enabled: flashEnabled,
+          live_stream_enabled: liveStreamEnabled,
+          latest_frame_at: row.latest_frame_at ? String(row.latest_frame_at) : null,
+          is_virtual: true,
+        };
+      }
+
+      const lastSeen = String(row.last_seen || new Date(0).toISOString());
+      const parsedLastSeen = Date.parse(lastSeen);
+      const ageMs = Number.isFinite(parsedLastSeen) ? nowMs - parsedLastSeen : Number.POSITIVE_INFINITY;
+      const rawStatus = String(row.status || 'ONLINE').toUpperCase();
+      let status: 'ONLINE' | 'OFFLINE' | 'MAINTENANCE' =
+        rawStatus === 'MAINTENANCE' ? 'MAINTENANCE' : rawStatus === 'OFFLINE' ? 'OFFLINE' : 'ONLINE';
+
+      if (status !== 'MAINTENANCE' && ageMs > NODE_OFFLINE_THRESHOLD_MS) {
+        if (status === 'ONLINE' && id) {
+          staleIds.push(id);
+        }
+        status = 'OFFLINE';
+      }
+
+      return {
+        id,
+        name: String(row.name || `Roadside Edge Node ${id}`),
+        latitude: Number(row.latitude ?? 12.8007),
+        longitude: Number(row.longitude ?? 77.577),
+        battery_voltage: Number(row.battery_voltage ?? 12.6),
+        status,
+        last_seen: lastSeen,
+        wifi_rssi: Number.isFinite(Number(row.wifi_rssi)) ? Math.round(Number(row.wifi_rssi)) : -60,
+        flash_enabled: flashEnabled,
+        live_stream_enabled: liveStreamEnabled,
+        latest_frame_at: row.latest_frame_at ? String(row.latest_frame_at) : null,
+        is_virtual: false,
+      };
+    });
+
+    if (persistToDb && supabaseAdmin && staleIds.length > 0) {
+      await supabaseAdmin
+        .from('nodes')
+        .update({ status: 'OFFLINE' })
+        .in('id', staleIds);
+    }
+
+    return normalized;
+  }
+
+  // GET /api/nodes (evaluates 130s dead-node heartbeat threshold)
+  app.get('/api/nodes', async (_req: Request, res: Response) => {
+    if (supabaseAdmin) {
+      let queryRes = await supabaseAdmin
+        .from('nodes')
+        .select('id, name, latitude, longitude, battery_voltage, status, last_seen, wifi_rssi, flash_enabled, live_stream_enabled, latest_frame_at')
         .order('id', { ascending: true });
-      if (!error) {
-        res.json({ nodes: data ?? [], source: 'supabase' });
+
+      if (queryRes.error && isMissingNodeFeatureColumnError(queryRes.error)) {
+        queryRes = await supabaseAdmin
+          .from('nodes')
+          .select('id, name, latitude, longitude, battery_voltage, status, last_seen')
+          .order('id', { ascending: true }) as unknown as typeof queryRes;
+      }
+
+      if (!queryRes.error) {
+        const evaluated = await applyDeadNodeCheck(
+          (queryRes.data ?? []) as Array<Record<string, unknown>>,
+          true
+        );
+        res.json({
+          nodes: evaluated,
+          offline_threshold_seconds: NODE_OFFLINE_THRESHOLD_SECONDS,
+          source: 'supabase',
+        });
         return;
       }
-      res.json({ nodes: sessionNodes, source: 'session_fallback', warning: error.message });
+      const fallbackEvaluated = await applyDeadNodeCheck(
+        sessionNodes as unknown as Array<Record<string, unknown>>,
+        false
+      );
+      res.json({
+        nodes: fallbackEvaluated,
+        offline_threshold_seconds: NODE_OFFLINE_THRESHOLD_SECONDS,
+        source: 'session_fallback',
+        warning: queryRes.error.message,
+      });
       return;
     }
 
-    res.json({ nodes: sessionNodes, source: 'session' });
+    const evaluated = await applyDeadNodeCheck(
+      sessionNodes as unknown as Array<Record<string, unknown>>,
+      false
+    );
+    res.json({
+      nodes: evaluated,
+      offline_threshold_seconds: NODE_OFFLINE_THRESHOLD_SECONDS,
+      source: 'session',
+    });
+  });
+
+  // POST /api/heartbeat (authenticated with X-Node-Key)
+  app.post('/api/heartbeat', requireNodeKey, async (req: Request, res: Response) => {
+    const nodeId = String(req.body?.node_id || 'NODE-01').trim();
+    if (!NODE_ID_REGEX.test(nodeId)) {
+      res.status(400).json({ error: 'Invalid node_id format.' });
+      return;
+    }
+
+    const rawRssi = Number(req.body?.wifi_rssi ?? -60);
+    const wifiRssi = Number.isFinite(rawRssi)
+      ? Math.round(Math.min(Math.max(rawRssi, -120), 0))
+      : -60;
+    const nowIso = new Date().toISOString();
+
+    if (supabaseAdmin) {
+      let updateRes = await supabaseAdmin
+        .from('nodes')
+        .update({ last_seen: nowIso, wifi_rssi: wifiRssi, status: 'ONLINE' })
+        .eq('id', nodeId)
+        .select('id, flash_enabled, live_stream_enabled');
+
+      if (updateRes.error && isMissingNodeFeatureColumnError(updateRes.error)) {
+        updateRes = (await supabaseAdmin
+          .from('nodes')
+          .update({ last_seen: nowIso, status: 'ONLINE' })
+          .eq('id', nodeId)
+          .select('id')) as unknown as typeof updateRes;
+      }
+
+      if (!updateRes.error && (!updateRes.data || updateRes.data.length === 0)) {
+        const insertPayload = {
+          id: nodeId,
+          name: `Roadside Edge Node ${nodeId}`,
+          latitude: 12.8007,
+          longitude: 77.577,
+          battery_voltage: 12.6,
+          status: 'ONLINE',
+          last_seen: nowIso,
+          wifi_rssi: wifiRssi,
+          flash_enabled: false,
+          live_stream_enabled: false,
+        };
+        const insRes = await supabaseAdmin.from('nodes').insert(insertPayload);
+        if (insRes.error && isMissingNodeFeatureColumnError(insRes.error)) {
+          await supabaseAdmin.from('nodes').insert({
+            id: nodeId,
+            name: `Roadside Edge Node ${nodeId}`,
+            latitude: 12.8007,
+            longitude: 77.577,
+            battery_voltage: 12.6,
+            status: 'ONLINE',
+            last_seen: nowIso,
+          });
+        }
+      }
+    }
+
+    const localNode = sessionNodes.find((n) => n.id === nodeId);
+    if (localNode) {
+      localNode.last_seen = nowIso;
+      localNode.wifi_rssi = wifiRssi;
+      localNode.status = 'ONLINE';
+    } else {
+      sessionNodes.push({
+        id: nodeId,
+        name: `Roadside Edge Node ${nodeId}`,
+        latitude: 12.8007,
+        longitude: 77.577,
+        battery_voltage: 12.6,
+        status: 'ONLINE',
+        last_seen: nowIso,
+        wifi_rssi: wifiRssi,
+        flash_enabled: false,
+        live_stream_enabled: false,
+        latest_frame_base64: null,
+        latest_frame_at: null,
+      });
+    }
+
+    const flags = await getNodeFlags(nodeId);
+    res.json({
+      ok: true,
+      node_id: nodeId,
+      status: 'ONLINE',
+      wifi_rssi: wifiRssi,
+      last_seen: nowIso,
+      flash_enabled: flags.flash_enabled,
+      live_stream: flags.live_stream,
+    });
+  });
+
+  // GET /api/nodes/:node_id/config (authenticated with X-Node-Key)
+  app.get('/api/nodes/:node_id/config', requireNodeKey, async (req: Request, res: Response) => {
+    const nodeId = String(req.params.node_id || '').trim();
+    if (!NODE_ID_REGEX.test(nodeId)) {
+      res.status(400).json({ error: 'Invalid node_id format.' });
+      return;
+    }
+
+    const flags = await getNodeFlags(nodeId);
+    res.json({
+      node_id: nodeId,
+      flash_enabled: flags.flash_enabled,
+      live_stream: flags.live_stream,
+    });
+  });
+
+  // PATCH /api/nodes/:node_id/settings (Admin-only remote camera controls)
+  app.patch('/api/nodes/:node_id/settings', requireAdminAuth, async (req: Request, res: Response) => {
+    const nodeId = String(req.params.node_id || '').trim();
+    if (!NODE_ID_REGEX.test(nodeId)) {
+      res.status(400).json({ error: 'Invalid node_id format.' });
+      return;
+    }
+
+    const hasFlash = typeof req.body?.flash_enabled === 'boolean';
+    const rawLive =
+      typeof req.body?.live_stream_enabled === 'boolean'
+        ? req.body.live_stream_enabled
+        : typeof req.body?.live_stream === 'boolean'
+        ? req.body.live_stream
+        : undefined;
+    const hasLive = typeof rawLive === 'boolean';
+
+    if (!hasFlash && !hasLive) {
+      res.status(400).json({ error: 'Provide flash_enabled and/or live_stream_enabled boolean fields.' });
+      return;
+    }
+
+    const current = await getNodeFlags(nodeId);
+    const nextFlash = hasFlash ? Boolean(req.body.flash_enabled) : current.flash_enabled;
+    const nextLive = hasLive ? Boolean(rawLive) : current.live_stream;
+
+    nodeSettingsCache.set(nodeId, {
+      flash_enabled: nextFlash,
+      live_stream_enabled: nextLive,
+    });
+
+    const localNode = sessionNodes.find((n) => n.id === nodeId);
+    if (localNode) {
+      localNode.flash_enabled = nextFlash;
+      localNode.live_stream_enabled = nextLive;
+    }
+
+    let warning: string | undefined;
+    if (supabaseAdmin) {
+      const updatePayload: Record<string, boolean> = {};
+      if (hasFlash) updatePayload.flash_enabled = nextFlash;
+      if (hasLive) updatePayload.live_stream_enabled = nextLive;
+
+      const { error } = await supabaseAdmin
+        .from('nodes')
+        .update(updatePayload)
+        .eq('id', nodeId);
+
+      if (error) {
+        if (isMissingNodeFeatureColumnError(error)) {
+          warning =
+            'Run Section 9 of supabase/schema.sql to persist flash_enabled and live_stream_enabled in Supabase.';
+        } else {
+          res.status(502).json({ error: error.message });
+          return;
+        }
+      }
+    }
+
+    broadcastSse('node_settings_updated', {
+      node_id: nodeId,
+      flash_enabled: nextFlash,
+      live_stream_enabled: nextLive,
+    });
+
+    res.json({
+      ok: true,
+      node_id: nodeId,
+      flash_enabled: nextFlash,
+      live_stream_enabled: nextLive,
+      live_stream: nextLive,
+      ...(warning ? { warning } : {}),
+    });
+  });
+
+  // POST /api/nodes/:node_id/stream-frame (authenticated with X-Node-Key)
+  app.post('/api/nodes/:node_id/stream-frame', requireNodeKey, (req: Request, res: Response) => {
+    const nodeId = String(req.params.node_id || '').trim();
+    if (!NODE_ID_REGEX.test(nodeId)) {
+      res.status(400).json({ error: 'Invalid node_id format.' });
+      return;
+    }
+
+    streamUpload.single('file')(req, res, async (multerErr) => {
+      if (multerErr) {
+        res.status(400).json({ error: multerErr.message });
+        return;
+      }
+      if (!req.file || req.file.buffer.length === 0) {
+        res.status(400).json({ error: 'A JPEG image file field named "file" is required.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const frameBase64 = req.file.buffer.toString('base64');
+      nodeStreamFrameCache.set(nodeId, { image_base64: frameBase64, updated_at: nowIso });
+
+      const localNode = sessionNodes.find((n) => n.id === nodeId);
+      if (localNode) {
+        localNode.last_seen = nowIso;
+        localNode.status = 'ONLINE';
+        localNode.latest_frame_base64 = frameBase64;
+        localNode.latest_frame_at = nowIso;
+      }
+
+      if (supabaseAdmin) {
+        const { error } = await supabaseAdmin
+          .from('nodes')
+          .update({
+            latest_frame_base64: frameBase64,
+            latest_frame_at: nowIso,
+            last_seen: nowIso,
+            status: 'ONLINE',
+          })
+          .eq('id', nodeId);
+
+        if (error && isMissingNodeFeatureColumnError(error)) {
+          await supabaseAdmin
+            .from('nodes')
+            .update({ last_seen: nowIso, status: 'ONLINE' })
+            .eq('id', nodeId);
+        }
+      }
+
+      const flags = await getNodeFlags(nodeId);
+      res.json({
+        ok: true,
+        node_id: nodeId,
+        updated_at: nowIso,
+        flash_enabled: flags.flash_enabled,
+        live_stream: flags.live_stream,
+      });
+    });
+  });
+
+  // GET /api/nodes/:node_id/stream-frame (authenticated dashboard viewer)
+  app.get('/api/nodes/:node_id/stream-frame', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    const nodeId = String(req.params.node_id || '').trim();
+    if (!NODE_ID_REGEX.test(nodeId)) {
+      res.status(400).json({ error: 'Invalid node_id format.' });
+      return;
+    }
+
+    const cachedFrame = nodeStreamFrameCache.get(nodeId);
+    const cachedSettings = nodeSettingsCache.get(nodeId);
+
+    if (supabaseAdmin) {
+      const { data, error } = await supabaseAdmin
+        .from('nodes')
+        .select('live_stream_enabled, flash_enabled, latest_frame_base64, latest_frame_at, status, last_seen, wifi_rssi')
+        .eq('id', nodeId)
+        .maybeSingle();
+
+      if (!error && data) {
+        const row = data as Record<string, unknown>;
+        const dbBase64 = typeof row.latest_frame_base64 === 'string' && row.latest_frame_base64
+          ? row.latest_frame_base64
+          : null;
+        const dbUpdatedAt = row.latest_frame_at ? String(row.latest_frame_at) : null;
+        res.json({
+          node_id: nodeId,
+          live_stream: Boolean(row.live_stream_enabled),
+          flash_enabled: Boolean(row.flash_enabled),
+          image_base64: dbBase64 ?? cachedFrame?.image_base64 ?? null,
+          updated_at: dbUpdatedAt ?? cachedFrame?.updated_at ?? null,
+          status: String(row.status || 'ONLINE'),
+          last_seen: row.last_seen ? String(row.last_seen) : null,
+          wifi_rssi: Number.isFinite(Number(row.wifi_rssi)) ? Math.round(Number(row.wifi_rssi)) : -60,
+        });
+        return;
+      }
+    }
+
+    const localNode = sessionNodes.find((n) => n.id === nodeId);
+    res.json({
+      node_id: nodeId,
+      live_stream: Boolean(cachedSettings?.live_stream_enabled ?? localNode?.live_stream_enabled),
+      flash_enabled: Boolean(cachedSettings?.flash_enabled ?? localNode?.flash_enabled),
+      image_base64: cachedFrame?.image_base64 ?? localNode?.latest_frame_base64 ?? null,
+      updated_at: cachedFrame?.updated_at ?? localNode?.latest_frame_at ?? null,
+      status: localNode?.status ?? 'OFFLINE',
+      last_seen: localNode?.last_seen ?? null,
+      wifi_rssi: localNode?.wifi_rssi ?? -60,
+    });
   });
 
   // GET /api/alerts
@@ -1315,8 +1711,8 @@ export function createApiApp(): Express {
     res.json({ alert: existing });
   });
 
-  // POST /api/nodes/:node_id/clear
-  app.post('/api/nodes/:node_id/clear', async (req: Request, res: Response) => {
+  // POST /api/nodes/:node_id/clear (authenticated with X-Node-Key)
+  app.post('/api/nodes/:node_id/clear', requireNodeKey, async (req: Request, res: Response) => {
     const nodeId = String(req.params.node_id || '').trim();
     if (!NODE_ID_REGEX.test(nodeId)) {
       res.status(400).json({ error: 'Invalid node_id format.' });
@@ -1567,8 +1963,25 @@ export function createApiApp(): Express {
     res.send(item.buffer);
   });
 
-  // POST /api/detect
+  // POST /api/detect (requires X-Node-Key for hardware OR X-Lab-Mode: true + valid Bearer session)
   app.post('/api/detect', (req: Request, res: Response) => {
+    const isLabMode = String(req.headers['x-lab-mode'] || '').trim().toLowerCase() === 'true';
+    if (isLabMode) {
+      const token = extractBearerToken(req);
+      const user = token ? verifySessionToken(token) : null;
+      if (!user) {
+        res.status(401).json({
+          detail: 'Unauthorized: X-Lab-Mode requires an authenticated WildGuard web session.',
+        });
+        return;
+      }
+    } else if (!verifyNodeKey(req)) {
+      res.status(401).json({
+        detail: 'Unauthorized hardware device. Missing or invalid X-Node-Key header.',
+      });
+      return;
+    }
+
     upload.single('file')(req, res, async (multerErr) => {
       if (multerErr) {
         res.status(400).json({ detail: multerErr.message });
@@ -1591,7 +2004,7 @@ export function createApiApp(): Express {
       const latitude = Number(req.body.latitude ?? 12.8007);
       const longitude = Number(req.body.longitude ?? 77.577);
       const batteryVoltage = Number(req.body.battery_voltage ?? 12.6);
-      const confidenceThreshold = Number(req.body.confidence_threshold ?? 0.55);
+      const requestedThreshold = Number(req.body.confidence_threshold ?? DEFAULT_CONFIDENCE_THRESHOLD);
       const dryRun = ['true', '1', 'yes'].includes(String(req.body.dry_run ?? 'false').toLowerCase());
       const isRecheck = ['true', '1', 'yes'].includes(String(req.body.is_recheck ?? 'false').toLowerCase());
 
@@ -1607,10 +2020,14 @@ export function createApiApp(): Express {
         res.status(400).json({ detail: 'Invalid longitude.' });
         return;
       }
-      if (!Number.isFinite(confidenceThreshold) || confidenceThreshold < 0.05 || confidenceThreshold > 0.99) {
+      if (!Number.isFinite(requestedThreshold) || requestedThreshold < 0.05 || requestedThreshold > 0.99) {
         res.status(400).json({ detail: 'confidence_threshold must be between 0.05 and 0.99.' });
         return;
       }
+      // Enforce strict >= 0.75 confidence on hardware roadside triggers
+      const confidenceThreshold = isLabMode
+        ? requestedThreshold
+        : Math.max(requestedThreshold, DEFAULT_CONFIDENCE_THRESHOLD);
 
       const safeBattery = Number.isFinite(batteryVoltage)
         ? Math.round(Math.min(Math.max(batteryVoltage, 0), 24) * 100) / 100
@@ -1813,6 +2230,11 @@ export function createApiApp(): Express {
               battery_voltage: safeBattery,
               status: 'ONLINE',
               last_seen: nowIso,
+              wifi_rssi: -60,
+              flash_enabled: false,
+              live_stream_enabled: false,
+              latest_frame_base64: null,
+              latest_frame_at: null,
             });
           }
 
@@ -1949,32 +2371,6 @@ export function createApiApp(): Express {
         predictions,
       });
     });
-  });
-
-  // GET /api/deliverables
-  app.get('/api/deliverables', (_req: Request, res: Response) => {
-    const files = DELIVERABLE_CATALOG.map((item) => {
-      const resolved = path.resolve(PROJECT_ROOT, item.relativePath);
-      if (!resolved.startsWith(PROJECT_ROOT + path.sep) || !fs.existsSync(resolved)) {
-        return {
-          id: item.id,
-          section: item.section,
-          filename: item.filename,
-          language: item.language,
-          summary: item.summary,
-          content: '',
-        };
-      }
-      return {
-        id: item.id,
-        section: item.section,
-        filename: item.filename,
-        language: item.language,
-        summary: item.summary,
-        content: fs.readFileSync(resolved, 'utf8'),
-      };
-    });
-    res.json({ files });
   });
 
   // Express error middleware so unexpected failures return structured JSON instead of crashing the runtime

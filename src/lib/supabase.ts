@@ -5,8 +5,16 @@ const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
 export const isSupabaseBrowserConfigured = Boolean(supabaseUrl && supabaseAnonKey);
 
+export const NODE_OFFLINE_THRESHOLD_MS = 130 * 1000;
+
 export const supabase: SupabaseClient | null = isSupabaseBrowserConfigured
   ? createClient(supabaseUrl, supabaseAnonKey, {
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: true,
+        storage: typeof window !== 'undefined' ? window.localStorage : undefined,
+      },
       realtime: {
         params: {
           eventsPerSecond: 10,

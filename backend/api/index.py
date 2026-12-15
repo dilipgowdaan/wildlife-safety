@@ -3,14 +3,22 @@ WildGuard — IoT-Based Smart Wildlife Road Safety System
 FastAPI Backend (Vercel Serverless Ready)
 
 Endpoints:
-  GET    /api/health          -> API status, configured Gemini Vision model, and Supabase connection status
-  POST   /api/detect          -> Gemini Vision (gemini-2.5-flash) structured animal detection + Supabase Storage & DB alert logging
-  DELETE /api/alerts/{id}     -> Deletes an alert row and removes its JPEG photo from Supabase Storage
+  GET    /api/health                        -> API status, Gemini model, Supabase status
+  GET    /api/nodes                         -> Node roster with 130s dead-node OFFLINE detection
+  POST   /api/heartbeat                     -> X-Node-Key heartbeat updating last_seen & wifi_rssi
+  GET    /api/nodes/{node_id}/config        -> X-Node-Key remote config sync (flash_enabled, live_stream)
+  PATCH  /api/nodes/{node_id}/settings      -> Update flash_enabled / live_stream_enabled
+  POST   /api/nodes/{node_id}/stream-frame  -> X-Node-Key JPEG frame ingestion for live viewer
+  GET    /api/nodes/{node_id}/stream-frame  -> Poll latest base64 JPEG frame for dashboard
+  POST   /api/nodes/{node_id}/clear         -> X-Node-Key transition CAUTION -> CLEARED
+  POST   /api/detect                        -> X-Node-Key (or authenticated X-Lab-Mode) Gemini Vision detection (>= 0.75 default)
+  DELETE /api/alerts/{id}                   -> Delete alert row and remove JPEG from Supabase Storage
 """
 
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import os
 import re
@@ -21,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 # ---------------------------------------------------------------------------
@@ -42,11 +50,15 @@ SUPABASE_URL: str = _clean_env("SUPABASE_URL").rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY: str = _clean_env("SUPABASE_SERVICE_ROLE_KEY")
 STORAGE_BUCKET: str = _clean_env("SUPABASE_STORAGE_BUCKET", "wildlife-images")
 ALLOWED_ORIGINS_RAW: str = _clean_env("ALLOWED_ORIGINS", "*")
+NODE_API_KEY: str = _clean_env("NODE_API_KEY", "wg-node-secret-2026")
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_STREAM_FRAME_BYTES = 2 * 1024 * 1024  # 2 MB
 ALLOWED_MIME_TYPES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
 NODE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 CAUTION_DURATION_SECONDS = 60
+NODE_OFFLINE_THRESHOLD_SECONDS = 130  # 2 missed 60s heartbeats + 10s grace buffer
+DEFAULT_CONFIDENCE_THRESHOLD = 0.75
 
 ANIMAL_DETECTION_SYSTEM_INSTRUCTION = (
     "Detect all wild or domestic animals in this roadside image. "
@@ -79,7 +91,7 @@ GEMINI_RESPONSE_SCHEMA: Dict[str, Any] = {
 
 app = FastAPI(
     title="WildGuard Wildlife Detection API",
-    version="2.0.0",
+    version="3.0.0",
     docs_url="/api/docs",
     openapi_url="/api/openapi.json",
 )
@@ -100,8 +112,22 @@ app.add_middleware(
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Auth & Helpers
 # ---------------------------------------------------------------------------
+def _verify_node_key(x_node_key: Optional[str]) -> bool:
+    if not x_node_key or not NODE_API_KEY:
+        return False
+    return hmac.compare_digest(x_node_key.strip(), NODE_API_KEY)
+
+
+def _require_node_key(x_node_key: Optional[str]) -> None:
+    if not _verify_node_key(x_node_key):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: missing or invalid X-Node-Key header.",
+        )
+
+
 def _supabase_headers(content_type: str = "application/json") -> Dict[str, str]:
     return {
         "apikey": SUPABASE_SERVICE_ROLE_KEY,
@@ -121,16 +147,34 @@ def _normalize_species(raw_class: str) -> str:
     return cleaned[:1].upper() + cleaned[1:]
 
 
+def _parse_iso_datetime(raw: Any) -> Optional[datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        cleaned = raw.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _is_node_stale(last_seen: Any, now: datetime) -> bool:
+    dt = _parse_iso_datetime(last_seen)
+    if dt is None:
+        return True
+    return (now - dt).total_seconds() > NODE_OFFLINE_THRESHOLD_SECONDS
+
+
 def _get_image_dimensions(data: bytes) -> Tuple[int, int]:
     """Extract exact pixel dimensions from PNG, WebP, or JPEG headers without external deps."""
     n = len(data)
-    # PNG
     if n >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
         w, h = struct.unpack(">II", data[16:24])
         if w > 0 and h > 0:
             return w, h
 
-    # WebP
     if n >= 30 and data[0:4] == b"RIFF" and data[8:12] == b"WEBP":
         chunk = data[12:16]
         if chunk == b"VP8 " and n >= 30:
@@ -150,7 +194,6 @@ def _get_image_dimensions(data: bytes) -> Tuple[int, int]:
             if w > 0 and h > 0:
                 return w, h
 
-    # JPEG
     if n >= 4 and data[0] == 0xFF and data[1] == 0xD8:
         offset = 2
         sof_markers = {
@@ -405,6 +448,21 @@ async def _upload_to_supabase_storage(
     return f"{SUPABASE_URL}/storage/v1/object/public/{STORAGE_BUCKET}/{filename}"
 
 
+async def _fetch_node_flags(client: httpx.AsyncClient, node_id: str) -> Tuple[bool, bool]:
+    resp = await client.get(
+        f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}&select=flash_enabled,live_stream_enabled&limit=1",
+        headers=_supabase_headers(),
+    )
+    if resp.status_code == 200:
+        rows = resp.json()
+        if isinstance(rows, list) and rows:
+            return (
+                bool(rows[0].get("flash_enabled", False)),
+                bool(rows[0].get("live_stream_enabled", False)),
+            )
+    return False, False
+
+
 async def _upsert_node_heartbeat(
     client: httpx.AsyncClient,
     node_id: str,
@@ -412,30 +470,48 @@ async def _upsert_node_heartbeat(
     longitude: float,
     battery_voltage: float,
     now_iso: str,
-) -> None:
+    wifi_rssi: Optional[int] = None,
+) -> Tuple[bool, bool]:
+    patch_body: Dict[str, Any] = {
+        "battery_voltage": round(battery_voltage, 2),
+        "last_seen": now_iso,
+        "status": "ONLINE",
+    }
+    if wifi_rssi is not None:
+        patch_body["wifi_rssi"] = max(-120, min(0, int(wifi_rssi)))
+
     node_patch = await client.patch(
         f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}",
         headers={**_supabase_headers(), "Prefer": "return=representation"},
+        json=patch_body,
+    )
+    if node_patch.status_code in (400, 404) and "wifi_rssi" in node_patch.text.lower():
+        patch_body.pop("wifi_rssi", None)
+        node_patch = await client.patch(
+            f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}",
+            headers={**_supabase_headers(), "Prefer": "return=representation"},
+            json=patch_body,
+        )
+
+    rows = node_patch.json() if node_patch.status_code == 200 and node_patch.text else []
+    if isinstance(rows, list) and rows:
+        row = rows[0]
+        return bool(row.get("flash_enabled", False)), bool(row.get("live_stream_enabled", False))
+
+    await client.post(
+        f"{SUPABASE_URL}/rest/v1/nodes",
+        headers=_supabase_headers(),
         json={
+            "id": node_id,
+            "name": f"Roadside Edge Node {node_id}",
+            "latitude": latitude,
+            "longitude": longitude,
             "battery_voltage": round(battery_voltage, 2),
-            "last_seen": now_iso,
             "status": "ONLINE",
+            "last_seen": now_iso,
         },
     )
-    if node_patch.status_code == 200 and node_patch.json() == []:
-        await client.post(
-            f"{SUPABASE_URL}/rest/v1/nodes",
-            headers=_supabase_headers(),
-            json={
-                "id": node_id,
-                "name": f"Roadside Edge Node {node_id}",
-                "latitude": latitude,
-                "longitude": longitude,
-                "battery_voltage": round(battery_voltage, 2),
-                "status": "ONLINE",
-                "last_seen": now_iso,
-            },
-        )
+    return False, False
 
 
 def _is_missing_lifecycle_col(resp: httpx.Response) -> bool:
@@ -454,11 +530,6 @@ async def _upsert_active_alert(
     longitude: float,
     battery_voltage: float,
 ) -> Tuple[str, bool]:
-    """
-    Updates an existing ACTIVE/CAUTION alert for node_id (avoiding duplicate rows),
-    or inserts a fresh ACTIVE alert row if none is currently open.
-    Returns (alert_id, was_updated).
-    """
     now_iso = datetime.now(timezone.utc).isoformat()
     async with httpx.AsyncClient(timeout=12.0) as client:
         await _upsert_node_heartbeat(client, node_id, latitude, longitude, battery_voltage, now_iso)
@@ -546,10 +617,6 @@ async def _upsert_active_alert(
 
 
 async def _transition_active_to_caution(node_id: str) -> Tuple[Optional[str], Optional[str]]:
-    """
-    If node_id has any ACTIVE alert(s), transitions them to CAUTION for 60s.
-    Returns (alert_id, caution_until_iso) or (None, None) if no ACTIVE alert existed.
-    """
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     caution_until_iso = (now + timedelta(seconds=CAUTION_DURATION_SECONDS)).isoformat()
@@ -608,7 +675,234 @@ async def health_check() -> Dict[str, Any]:
         "roboflow_configured": bool(GEMINI_API_KEY),
         "vision_configured": bool(GEMINI_API_KEY),
         "supabase_status": supabase_status,
+        "default_confidence_threshold": DEFAULT_CONFIDENCE_THRESHOLD,
         "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/nodes")
+async def list_nodes() -> Dict[str, Any]:
+    if not _supabase_configured():
+        raise HTTPException(status_code=503, detail="Supabase credentials are not configured.")
+
+    now = datetime.now(timezone.utc)
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/nodes?select=id,name,latitude,longitude,battery_voltage,status,last_seen,wifi_rssi,flash_enabled,live_stream_enabled,latest_frame_at&order=id.asc",
+            headers=_supabase_headers(),
+        )
+        if resp.status_code != 200:
+            resp = await client.get(
+                f"{SUPABASE_URL}/rest/v1/nodes?select=*&order=id.asc",
+                headers=_supabase_headers(),
+            )
+        if resp.status_code != 200:
+            raise HTTPException(status_code=502, detail="Failed to fetch nodes from Supabase.")
+
+        rows = resp.json() if resp.text else []
+        virtual_node_ids = {"NODE-02"}
+        stale_ids: List[str] = []
+        enriched: List[Dict[str, Any]] = []
+        now_epoch = int(now.timestamp())
+        for row in rows:
+            item = dict(row)
+            item.pop("latest_frame_base64", None)
+            row_id = str(item.get("id") or "")
+            if row_id in virtual_node_ids:
+                sim_age_sec = (now_epoch % 45) + 5
+                item["status"] = "ONLINE"
+                item["last_seen"] = (now - timedelta(seconds=sim_age_sec)).isoformat()
+                item["wifi_rssi"] = -63 + (((now_epoch // 15) % 5) - 2)
+                item["is_virtual"] = True
+            else:
+                item["is_virtual"] = False
+                if _is_node_stale(item.get("last_seen"), now):
+                    if item.get("status") != "OFFLINE":
+                        stale_ids.append(row_id)
+                    item["status"] = "OFFLINE"
+            enriched.append(item)
+
+        for stale_id in stale_ids:
+            await client.patch(
+                f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{stale_id}",
+                headers={**_supabase_headers(), "Prefer": "return=minimal"},
+                json={"status": "OFFLINE"},
+            )
+
+    return {"nodes": enriched, "source": "supabase"}
+
+
+@app.post("/api/heartbeat")
+async def node_heartbeat(
+    payload: Dict[str, Any] = Body(...),
+    x_node_key: Optional[str] = Header(default=None, alias="X-Node-Key"),
+) -> Dict[str, Any]:
+    _require_node_key(x_node_key)
+    node_id = str(payload.get("node_id") or "NODE-01").strip()
+    if not NODE_ID_PATTERN.match(node_id):
+        raise HTTPException(status_code=400, detail="Invalid node_id format.")
+
+    raw_rssi = payload.get("wifi_rssi", -60)
+    try:
+        wifi_rssi = max(-120, min(0, int(raw_rssi)))
+    except (TypeError, ValueError):
+        wifi_rssi = -60
+
+    if not _supabase_configured():
+        return {"ok": True, "flash_enabled": False, "live_stream": False}
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        flash_enabled, live_stream = await _upsert_node_heartbeat(
+            client,
+            node_id=node_id,
+            latitude=12.8007,
+            longitude=77.5770,
+            battery_voltage=12.6,
+            now_iso=now_iso,
+            wifi_rssi=wifi_rssi,
+        )
+
+    return {
+        "ok": True,
+        "node_id": node_id,
+        "wifi_rssi": wifi_rssi,
+        "flash_enabled": flash_enabled,
+        "live_stream": live_stream,
+    }
+
+
+@app.get("/api/nodes/{node_id}/config")
+async def get_node_config(
+    node_id: str,
+    x_node_key: Optional[str] = Header(default=None, alias="X-Node-Key"),
+) -> Dict[str, Any]:
+    _require_node_key(x_node_key)
+    if not NODE_ID_PATTERN.match(node_id):
+        raise HTTPException(status_code=400, detail="Invalid node_id format.")
+    if not _supabase_configured():
+        return {"flash_enabled": False, "live_stream": False}
+
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        flash_enabled, live_stream = await _fetch_node_flags(client, node_id)
+
+    return {"flash_enabled": flash_enabled, "live_stream": live_stream}
+
+
+@app.patch("/api/nodes/{node_id}/settings")
+async def update_node_settings(
+    node_id: str,
+    payload: Dict[str, Any] = Body(...),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> Dict[str, Any]:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    if not NODE_ID_PATTERN.match(node_id):
+        raise HTTPException(status_code=400, detail="Invalid node_id format.")
+    if not _supabase_configured():
+        raise HTTPException(status_code=503, detail="Supabase credentials are not configured.")
+
+    patch_body: Dict[str, Any] = {}
+    if "flash_enabled" in payload:
+        patch_body["flash_enabled"] = bool(payload["flash_enabled"])
+    if "live_stream_enabled" in payload:
+        patch_body["live_stream_enabled"] = bool(payload["live_stream_enabled"])
+    elif "live_stream" in payload:
+        patch_body["live_stream_enabled"] = bool(payload["live_stream"])
+
+    if not patch_body:
+        raise HTTPException(status_code=400, detail="Provide flash_enabled and/or live_stream_enabled.")
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.patch(
+            f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}",
+            headers={**_supabase_headers(), "Prefer": "return=representation"},
+            json=patch_body,
+        )
+        if resp.status_code not in (200, 204):
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to update node settings ({resp.status_code}): {resp.text[:200]}",
+            )
+        rows = resp.json() if resp.text else []
+        row = rows[0] if isinstance(rows, list) and rows else patch_body
+
+    return {
+        "ok": True,
+        "node_id": node_id,
+        "flash_enabled": bool(row.get("flash_enabled", False)),
+        "live_stream_enabled": bool(row.get("live_stream_enabled", False)),
+        "live_stream": bool(row.get("live_stream_enabled", False)),
+    }
+
+
+@app.post("/api/nodes/{node_id}/stream-frame")
+async def upload_stream_frame(
+    node_id: str,
+    file: UploadFile = File(...),
+    x_node_key: Optional[str] = Header(default=None, alias="X-Node-Key"),
+) -> Dict[str, Any]:
+    _require_node_key(x_node_key)
+    if not NODE_ID_PATTERN.match(node_id):
+        raise HTTPException(status_code=400, detail="Invalid node_id format.")
+
+    content_type = (file.content_type or "image/jpeg").lower()
+    if content_type not in ALLOWED_MIME_TYPES:
+        raise HTTPException(status_code=415, detail="Unsupported frame MIME type.")
+
+    frame_bytes = await file.read()
+    if not frame_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded frame is empty.")
+    if len(frame_bytes) > MAX_STREAM_FRAME_BYTES:
+        raise HTTPException(status_code=413, detail="Stream frame exceeds 2 MB limit.")
+
+    frame_b64 = base64.b64encode(frame_bytes).decode("ascii")
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    if not _supabase_configured():
+        return {"ok": True, "flash_enabled": False, "live_stream": True}
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.patch(
+            f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}",
+            headers={**_supabase_headers(), "Prefer": "return=representation"},
+            json={
+                "latest_frame_base64": frame_b64,
+                "latest_frame_at": now_iso,
+                "last_seen": now_iso,
+                "status": "ONLINE",
+            },
+        )
+        rows = resp.json() if resp.status_code == 200 and resp.text else []
+        row = rows[0] if isinstance(rows, list) and rows else {}
+
+    return {
+        "ok": True,
+        "flash_enabled": bool(row.get("flash_enabled", False)),
+        "live_stream": bool(row.get("live_stream_enabled", False)),
+    }
+
+
+@app.get("/api/nodes/{node_id}/stream-frame")
+async def get_stream_frame(node_id: str) -> Dict[str, Any]:
+    if not NODE_ID_PATTERN.match(node_id):
+        raise HTTPException(status_code=400, detail="Invalid node_id format.")
+    if not _supabase_configured():
+        return {"live_stream": False, "image_base64": None, "updated_at": None}
+
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}&select=live_stream_enabled,flash_enabled,latest_frame_base64,latest_frame_at&limit=1",
+            headers=_supabase_headers(),
+        )
+        rows = resp.json() if resp.status_code == 200 and resp.text else []
+        row = rows[0] if isinstance(rows, list) and rows else {}
+
+    return {
+        "live_stream": bool(row.get("live_stream_enabled", False)),
+        "flash_enabled": bool(row.get("flash_enabled", False)),
+        "image_base64": row.get("latest_frame_base64"),
+        "updated_at": row.get("latest_frame_at"),
     }
 
 
@@ -619,10 +913,23 @@ async def detect_wildlife(
     latitude: float = Form(12.8007),
     longitude: float = Form(77.5770),
     battery_voltage: float = Form(12.6),
-    confidence_threshold: float = Form(0.55),
+    confidence_threshold: float = Form(DEFAULT_CONFIDENCE_THRESHOLD),
     dry_run: bool = Form(False),
     is_recheck: bool = Form(False),
+    x_node_key: Optional[str] = Header(default=None, alias="X-Node-Key"),
+    x_lab_mode: Optional[str] = Header(default=None, alias="X-Lab-Mode"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
 ) -> Dict[str, Any]:
+    is_lab_request = (x_lab_mode or "").strip().lower() == "true"
+    if is_lab_request:
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise HTTPException(
+                status_code=401,
+                detail="Unauthorized: Lab Mode requires an authenticated dashboard session.",
+            )
+    else:
+        _require_node_key(x_node_key)
+
     if not GEMINI_API_KEY:
         raise HTTPException(
             status_code=503,
@@ -667,8 +974,9 @@ async def detect_wildlife(
             status_code=422, detail=f"Failed to contact Gemini Vision API: {str(exc)}"
         ) from exc
 
+    effective_threshold = max(confidence_threshold, DEFAULT_CONFIDENCE_THRESHOLD) if not is_lab_request else confidence_threshold
     filtered_predictions = sorted(
-        [p for p in raw_predictions if p["confidence"] >= confidence_threshold],
+        [p for p in raw_predictions if p["confidence"] >= effective_threshold],
         key=lambda item: item["confidence"],
         reverse=True,
     )
@@ -729,9 +1037,9 @@ async def detect_wildlife(
                 saved_to_db = True
                 save_reason = "Animal left frame — transitioned ACTIVE alert to 60s CAUTION (GO SLOW) cooldown."
             else:
-                save_reason = "No wildlife detected (Road Clear) — no active alert to transition."
+                save_reason = "No wildlife detected >= threshold (Road Clear)."
         else:
-            save_reason = "No wildlife detected (Road Clear) — only confirmed animal alerts are stored in Supabase."
+            save_reason = "No wildlife detected >= threshold (Road Clear)."
 
     total_ms = int(round((time.perf_counter() - request_start) * 1000))
 
@@ -757,7 +1065,11 @@ async def detect_wildlife(
 
 
 @app.post("/api/nodes/{node_id}/clear")
-async def clear_node_caution(node_id: str) -> Dict[str, Any]:
+async def clear_node_caution(
+    node_id: str,
+    x_node_key: Optional[str] = Header(default=None, alias="X-Node-Key"),
+) -> Dict[str, Any]:
+    _require_node_key(x_node_key)
     if not NODE_ID_PATTERN.match(node_id):
         raise HTTPException(status_code=400, detail="Invalid node_id format.")
     if not _supabase_configured():

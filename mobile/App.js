@@ -54,6 +54,22 @@ const supabase =
       })
     : null;
 
+const NODE_OFFLINE_THRESHOLD_MS = 130 * 1000;
+
+function isVirtualNode(node) {
+  return Boolean(node?.is_virtual) || node?.id === 'NODE-02';
+}
+
+function isNodeOffline(node, nowMs = Date.now()) {
+  if (!node) return true;
+  if (isVirtualNode(node)) return false;
+  if (node.status === 'OFFLINE') return true;
+  if (node.status === 'MAINTENANCE') return false;
+  const lastMs = Date.parse(node.last_seen || '');
+  if (!Number.isFinite(lastMs)) return true;
+  return nowMs - lastMs > NODE_OFFLINE_THRESHOLD_MS;
+}
+
 function formatRelativeTime(isoString, nowMs = Date.now()) {
   if (!isoString) return 'Unknown time';
   const diffSec = Math.max(0, Math.floor((nowMs - new Date(isoString).getTime()) / 1000));
@@ -90,7 +106,8 @@ export default function App() {
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState(null);
 
-  // Live alerts state
+  // Live alerts & roadside node health state
+  const [nodes, setNodes] = useState([]);
   const [alerts, setAlerts] = useState([]);
   const [filterMode, setFilterMode] = useState('ACTIVE'); // 'ACTIVE' (ACTIVE + CAUTION) | 'ALL'
   const [loading, setLoading] = useState(true);
@@ -161,6 +178,7 @@ export default function App() {
     setPasswordInput('');
     setConfirmPasswordInput('');
     setAuthError(null);
+    setNodes([]);
     setAlerts([]);
   }, []);
 
@@ -302,10 +320,38 @@ export default function App() {
     [isAdmin]
   );
 
+  const fetchNodes = useCallback(async () => {
+    if (!authToken) return;
+    try {
+      if (API_BASE_URL) {
+        const res = await fetch(`${API_BASE_URL}/api/nodes`);
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data.nodes)) {
+            setNodes(data.nodes);
+            return;
+          }
+        }
+      }
+      if (supabase) {
+        const { data, error } = await supabase
+          .from('nodes')
+          .select('id, name, latitude, longitude, status, last_seen, wifi_rssi, flash_enabled, live_stream_enabled')
+          .order('id', { ascending: true });
+        if (!error && Array.isArray(data)) {
+          setNodes(data);
+        }
+      }
+    } catch {
+      // Keep existing node list on transient network blip
+    }
+  }, [authToken]);
+
   const fetchAlerts = useCallback(async () => {
     if (!authToken) return;
     try {
       setErrorMsg(null);
+      await fetchNodes();
       if (supabase) {
         const { data, error } = await supabase
           .from('alerts')
@@ -329,19 +375,26 @@ export default function App() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [authToken]);
+  }, [authToken, fetchNodes]);
 
-  // Initial load + Supabase Realtime subscription (or 10s API polling fallback if Supabase env vars are unset)
+  // Initial load + Supabase Realtime subscription + 30s node health polling
   useEffect(() => {
     if (!authToken) return undefined;
     setLoading(true);
     fetchAlerts();
 
+    const nodePollId = setInterval(() => {
+      fetchNodes();
+    }, 30000);
+
     if (!supabase) {
       const pollId = setInterval(() => {
         fetchAlerts();
       }, 10000);
-      return () => clearInterval(pollId);
+      return () => {
+        clearInterval(nodePollId);
+        clearInterval(pollId);
+      };
     }
 
     const channel = supabase
@@ -380,23 +433,31 @@ export default function App() {
           }
         }
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'nodes' },
+        () => {
+          fetchNodes();
+        }
+      )
       .subscribe();
 
     return () => {
+      clearInterval(nodePollId);
       supabase.removeChannel(channel);
     };
-  }, [authToken, fetchAlerts, triggerLocalAlert]);
+  }, [authToken, fetchAlerts, fetchNodes, triggerLocalAlert]);
 
   const hasLiveAlerts = useMemo(
     () => alerts.some((a) => a.status === 'ACTIVE' || a.status === 'CAUTION'),
     [alerts]
   );
 
-  // Live 1s ticker while ACTIVE or CAUTION alerts are present
+  // Live ticker: 1s while ACTIVE/CAUTION alerts exist, 5s otherwise to update heartbeat ages & 130s offline check
   useEffect(() => {
-    if (!authToken || !hasLiveAlerts) return undefined;
+    if (!authToken) return undefined;
     setNowMs(Date.now());
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    const timer = setInterval(() => setNowMs(Date.now()), hasLiveAlerts ? 1000 : 5000);
     return () => clearInterval(timer);
   }, [authToken, hasLiveAlerts]);
 
@@ -829,6 +890,14 @@ export default function App() {
   const topCautionAlert = cautionAlertsList[0];
   const topCautionSec = topCautionAlert ? getCautionRemainingSec(topCautionAlert, nowMs) : 0;
 
+  const evaluatedNodes = nodes.map((node) => ({
+    node,
+    offline: isNodeOffline(node, nowMs),
+  }));
+  const offlineNodes = evaluatedNodes.filter((entry) => entry.offline).map((entry) => entry.node);
+  const onlineNodes = evaluatedNodes.filter((entry) => !entry.offline).map((entry) => entry.node);
+  const hasOfflineNodes = offlineNodes.length > 0;
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar barStyle="light-content" backgroundColor="#060B10" />
@@ -878,6 +947,62 @@ export default function App() {
         </View>
       </View>
 
+      {/* Live Node Health Status Banner (Fail-Safe Heartbeat Monitor) */}
+      {nodes.length > 0 ? (
+        <View
+          style={[
+            styles.nodeHealthBanner,
+            hasOfflineNodes ? styles.nodeHealthOffline : styles.nodeHealthOnline,
+          ]}
+        >
+          <View style={styles.nodeHealthHeaderRow}>
+            <Text
+              style={[
+                styles.nodeHealthTitle,
+                hasOfflineNodes ? styles.nodeHealthTitleOffline : styles.nodeHealthTitleOnline,
+              ]}
+            >
+              {hasOfflineNodes
+                ? `OFFLINE / CAUTION — ${offlineNodes.length} Camera Node${offlineNodes.length === 1 ? '' : 's'} Offline`
+                : `ONLINE — ${onlineNodes.length} Roadside Camera Node${onlineNodes.length === 1 ? '' : 's'} Active`}
+            </Text>
+            <View
+              style={[
+                styles.nodeHealthBadge,
+                hasOfflineNodes ? styles.nodeBadgeOffline : styles.nodeBadgeOnline,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.nodeHealthBadgeText,
+                  hasOfflineNodes ? styles.nodeBadgeTextOffline : styles.nodeBadgeTextOnline,
+                ]}
+              >
+                {hasOfflineNodes ? 'CAUTION' : 'ONLINE'}
+              </Text>
+            </View>
+          </View>
+
+          {evaluatedNodes.map(({ node, offline }) => {
+            const rssi = typeof node.wifi_rssi === 'number' ? node.wifi_rssi : -60;
+            const nodeLabel = isVirtualNode(node) ? `${node.id} (Virtual)` : node.id;
+            return (
+              <Text
+                key={String(node.id)}
+                style={[
+                  styles.nodeHealthRowText,
+                  offline ? styles.nodeHealthRowOffline : styles.nodeHealthRowOnline,
+                ]}
+              >
+                {offline
+                  ? `${nodeLabel} · OFFLINE / CAUTION · Last heartbeat ${formatRelativeTime(node.last_seen, nowMs)}`
+                  : `${nodeLabel} · ONLINE · Wi-Fi ${rssi} dBm · ${formatRelativeTime(node.last_seen, nowMs)}`}
+              </Text>
+            );
+          })}
+        </View>
+      ) : null}
+
       {/* Civilian Driver Mode: Prominent Highway Status & Safety Banner */}
       {!isAdmin && (
         <View
@@ -885,7 +1010,7 @@ export default function App() {
             styles.driverBanner,
             activeCount > 0
               ? styles.driverBannerDanger
-              : cautionCount > 0
+              : cautionCount > 0 || hasOfflineNodes
               ? styles.driverBannerCaution
               : styles.driverBannerSafe,
           ]}
@@ -895,7 +1020,7 @@ export default function App() {
               styles.driverBannerTitle,
               activeCount > 0
                 ? styles.driverTitleDanger
-                : cautionCount > 0
+                : cautionCount > 0 || hasOfflineNodes
                 ? styles.driverTitleCaution
                 : styles.driverTitleSafe,
             ]}
@@ -904,11 +1029,15 @@ export default function App() {
               ? `STOP — ${topActiveAlert?.species || 'Wildlife'} on Highway`
               : cautionCount > 0
               ? `GO SLOW — Clear in ${String(topCautionSec).padStart(2, '0')}s`
+              : hasOfflineNodes
+              ? 'CAUTION — Roadside Camera Offline'
               : 'CORRIDOR CLEAR — Road Safe'}
           </Text>
           <Text style={styles.driverBannerBody}>
             {activeCount > 0 || cautionCount > 0
               ? 'Reduce speed to 30 km/h, switch to low-beam headlights, and do not honk near wildlife.'
+              : hasOfflineNodes
+              ? 'Roadside camera heartbeat lost (>130s). Drive carefully and watch the forest shoulders.'
               : 'No active wildlife crossings reported along Bannerghatta–Bengaluru forest road.'}
           </Text>
         </View>
@@ -1115,9 +1244,77 @@ const styles = StyleSheet.create({
   segmentTextActive: {
     color: '#F8FAFC',
   },
-  driverBanner: {
+  nodeHealthBanner: {
     marginHorizontal: 18,
     marginTop: 14,
+    padding: 13,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 5,
+  },
+  nodeHealthOnline: {
+    backgroundColor: 'rgba(16, 185, 129, 0.09)',
+    borderColor: 'rgba(16, 185, 129, 0.35)',
+  },
+  nodeHealthOffline: {
+    backgroundColor: 'rgba(245, 158, 11, 0.14)',
+    borderColor: 'rgba(239, 68, 68, 0.5)',
+  },
+  nodeHealthHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  nodeHealthTitle: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  nodeHealthTitleOnline: {
+    color: '#6EE7B7',
+  },
+  nodeHealthTitleOffline: {
+    color: '#FCD34D',
+  },
+  nodeHealthBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  nodeBadgeOnline: {
+    backgroundColor: 'rgba(16, 185, 129, 0.18)',
+    borderColor: 'rgba(16, 185, 129, 0.45)',
+  },
+  nodeBadgeOffline: {
+    backgroundColor: 'rgba(220, 38, 38, 0.22)',
+    borderColor: 'rgba(239, 68, 68, 0.5)',
+  },
+  nodeHealthBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+  },
+  nodeBadgeTextOnline: {
+    color: '#34D399',
+  },
+  nodeBadgeTextOffline: {
+    color: '#FCA5A5',
+  },
+  nodeHealthRowText: {
+    fontSize: 11,
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+  },
+  nodeHealthRowOnline: {
+    color: '#CBD5E1',
+  },
+  nodeHealthRowOffline: {
+    color: '#FDE68A',
+  },
+  driverBanner: {
+    marginHorizontal: 18,
+    marginTop: 12,
     padding: 14,
     borderRadius: 12,
     borderWidth: 1,

@@ -6,6 +6,11 @@ export interface SensorNode {
   battery_voltage: number;
   status: 'ONLINE' | 'OFFLINE' | 'MAINTENANCE';
   last_seen: string;
+  wifi_rssi?: number;
+  flash_enabled?: boolean;
+  live_stream_enabled?: boolean;
+  latest_frame_at?: string | null;
+  is_virtual?: boolean;
 }
 
 export type AlertStatus = 'ACTIVE' | 'CAUTION' | 'CLEARED' | 'RESOLVED';
@@ -80,16 +85,7 @@ export interface HealthResponse {
   timestamp: string;
 }
 
-export interface DeliverableFile {
-  id: string;
-  section: string;
-  filename: string;
-  language: string;
-  summary: string;
-  content: string;
-}
-
-export type ActiveView = 'operations' | 'test-lab' | 'analytics' | 'deliverables' | 'team';
+export type ActiveView = 'operations' | 'test-lab' | 'analytics' | 'node-cam' | 'team';
 
 export type UserRole = 'ADMIN' | 'CIVILIAN';
 

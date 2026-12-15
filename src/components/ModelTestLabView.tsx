@@ -13,6 +13,7 @@ import type { DetectResponse, HealthResponse, SensorNode } from '../types/wildli
 import { API_BASE_URL, apiUrl } from '../lib/supabase';
 
 interface ModelTestLabViewProps {
+  authToken: string;
   nodes: SensorNode[];
   health: HealthResponse | null;
   onAlertCreated: () => Promise<void>;
@@ -107,6 +108,7 @@ async function downscaleImageToJpeg(
 }
 
 export default function ModelTestLabView({
+  authToken,
   nodes,
   health,
   onAlertCreated,
@@ -114,7 +116,7 @@ export default function ModelTestLabView({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [uploadDims, setUploadDims] = useState<UploadImageDimensions | null>(null);
-  const [confidencePct, setConfidencePct] = useState<number>(55);
+  const [confidencePct, setConfidencePct] = useState<number>(75);
   const [selectedNodeId, setSelectedNodeId] = useState<string>(nodes[0]?.id || 'NODE-01');
   const [mode, setMode] = useState<'dry_run' | 'live'>('dry_run');
 
@@ -362,16 +364,23 @@ export default function ModelTestLabView({
       formData.append('confidence_threshold', String(confidencePct / 100));
       formData.append('dry_run', effectiveMode === 'dry_run' ? 'true' : 'false');
 
+      const requestHeaders: Record<string, string> = {
+        'X-Lab-Mode': 'true',
+        Authorization: `Bearer ${authToken}`,
+      };
+
       const targetUrl = apiUrl('/api/detect');
       let response: Response;
       try {
         response = await fetch(targetUrl, {
           method: 'POST',
+          headers: requestHeaders,
           body: formData,
         });
         if (API_BASE_URL && response.status === 404) {
           response = await fetch('/api/detect', {
             method: 'POST',
+            headers: requestHeaders,
             body: formData,
           });
         }
@@ -379,6 +388,7 @@ export default function ModelTestLabView({
         if (API_BASE_URL) {
           response = await fetch('/api/detect', {
             method: 'POST',
+            headers: requestHeaders,
             body: formData,
           });
         } else {
@@ -454,8 +464,7 @@ export default function ModelTestLabView({
           <AlertCircle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
           <p className="text-xs text-amber-200 leading-relaxed">
             <span className="font-semibold text-amber-100">Supabase tables not initialized yet.</span>{' '}
-            Run the SQL script from the <span className="font-semibold">Firmware &amp; Test Code</span> tab (
-            <code className="font-mono text-amber-100">supabase/schema.sql</code>) inside your Supabase SQL Editor before using Simulate Live Alert mode.
+            Run <code className="font-mono text-amber-100">supabase/schema.sql</code> inside your Supabase SQL Editor before using Simulate Live Alert mode.
           </p>
         </div>
       )}
@@ -607,7 +616,7 @@ export default function ModelTestLabView({
               />
               <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-500">
                 <span>20%</span>
-                <span>Default 55%</span>
+                <span>Default 75%</span>
                 <span>95%</span>
               </div>
             </div>

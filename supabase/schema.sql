@@ -14,7 +14,12 @@ CREATE TABLE IF NOT EXISTS public.nodes (
     longitude DOUBLE PRECISION NOT NULL,
     battery_voltage REAL NOT NULL DEFAULT 12.6,
     status TEXT NOT NULL DEFAULT 'ONLINE' CHECK (status IN ('ONLINE', 'OFFLINE', 'MAINTENANCE')),
-    last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    wifi_rssi INTEGER NOT NULL DEFAULT -60,
+    flash_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    live_stream_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    latest_frame_base64 TEXT,
+    latest_frame_at TIMESTAMPTZ
 );
 
 -- 2. Wildlife Detection Alerts Table
@@ -215,3 +220,14 @@ CREATE POLICY "Service role full access on app_users"
     TO service_role
     USING (true)
     WITH CHECK (true);
+
+-- 9. Safe Migration for Node Health, Remote Flash LED & On-Demand Live Camera Stream
+ALTER TABLE public.nodes
+    ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'ONLINE',
+    ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ADD COLUMN IF NOT EXISTS wifi_rssi INTEGER NOT NULL DEFAULT -60,
+    ADD COLUMN IF NOT EXISTS flash_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS live_stream_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS latest_frame_base64 TEXT,
+    ADD COLUMN IF NOT EXISTS latest_frame_at TIMESTAMPTZ;
+

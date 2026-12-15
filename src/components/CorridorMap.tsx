@@ -1,7 +1,16 @@
 import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import type { SensorNode, WildlifeAlert } from '../types/wildlife';
-import { formatRelativeTime, isSafeImageUrl } from '../lib/supabase';
+import { formatRelativeTime, isSafeImageUrl, NODE_OFFLINE_THRESHOLD_MS } from '../lib/supabase';
+
+function isNodeOfflineNow(node: SensorNode): boolean {
+  if (node.is_virtual || node.id === 'NODE-02') return false;
+  if (node.status === 'OFFLINE') return true;
+  if (node.status === 'MAINTENANCE') return false;
+  const lastMs = Date.parse(node.last_seen);
+  if (!Number.isFinite(lastMs)) return true;
+  return Date.now() - lastMs > NODE_OFFLINE_THRESHOLD_MS;
+}
 
 interface CorridorMapProps {
   nodes: SensorNode[];
@@ -42,13 +51,14 @@ function buildPopupElement(node: SensorNode, liveAlert: WildlifeAlert | undefine
   headerRow.style.gap = '8px';
 
   const titleEl = document.createElement('div');
-  titleEl.textContent = node.id;
+  titleEl.textContent = node.is_virtual || node.id === 'NODE-02' ? `${node.id} (Virtual)` : node.id;
   titleEl.style.fontWeight = '700';
   titleEl.style.fontSize = '14px';
   titleEl.style.color = '#F8FAFC';
 
   const isActive = liveAlert?.status === 'ACTIVE';
   const isCaution = liveAlert?.status === 'CAUTION';
+  const isOffline = isNodeOfflineNow(node);
 
   const statusEl = document.createElement('div');
   if (isActive && liveAlert) {
@@ -56,6 +66,9 @@ function buildPopupElement(node: SensorNode, liveAlert: WildlifeAlert | undefine
     statusEl.style.color = '#F87171';
   } else if (isCaution && liveAlert) {
     statusEl.textContent = `GO SLOW: ${liveAlert.species}`;
+    statusEl.style.color = '#FBBF24';
+  } else if (isOffline) {
+    statusEl.textContent = 'OFFLINE / CAUTION';
     statusEl.style.color = '#FBBF24';
   } else {
     statusEl.textContent = 'Road Safe';
@@ -92,8 +105,12 @@ function buildPopupElement(node: SensorNode, liveAlert: WildlifeAlert | undefine
     const remSec = Math.max(0, Math.ceil((expiryMs - Date.now()) / 1000));
     metaEl.style.color = '#FCD34D';
     metaEl.textContent = `Wildlife recently seen · Clear in ~${remSec}s`;
+  } else if (isOffline) {
+    metaEl.style.color = '#FCD34D';
+    metaEl.textContent = `Heartbeat lost · Last seen ${formatRelativeTime(node.last_seen)}`;
   } else {
-    metaEl.textContent = `${node.latitude.toFixed(4)}, ${node.longitude.toFixed(4)}`;
+    const rssiText = typeof node.wifi_rssi === 'number' ? ` · ${node.wifi_rssi} dBm` : '';
+    metaEl.textContent = `${node.latitude.toFixed(4)}, ${node.longitude.toFixed(4)}${rssiText}`;
   }
   body.appendChild(metaEl);
 
@@ -170,10 +187,11 @@ export default function CorridorMap({
       const liveAlert = liveAlertByNode.get(node.id);
       const isAlerting = liveAlert?.status === 'ACTIVE';
       const isCaution = liveAlert?.status === 'CAUTION';
+      const isOffline = isNodeOfflineNow(node);
 
       const iconHtml = isAlerting
         ? '<div class="wildguard-marker-wrapper"><div class="wildguard-marker-pulse"></div><div class="wildguard-marker-core wildguard-marker-core--alert"></div></div>'
-        : isCaution
+        : isCaution || isOffline
         ? '<div class="wildguard-marker-wrapper"><div class="wildguard-marker-pulse wildguard-marker-pulse--caution"></div><div class="wildguard-marker-core wildguard-marker-core--caution"></div></div>'
         : '<div class="wildguard-marker-wrapper"><div class="wildguard-marker-core wildguard-marker-core--safe"></div></div>';
 

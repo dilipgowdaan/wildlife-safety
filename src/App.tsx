@@ -13,8 +13,57 @@ import LoginView from './components/LoginView';
 import LiveOperationsView from './components/LiveOperationsView';
 import ModelTestLabView from './components/ModelTestLabView';
 import AnalyticsLogsView from './components/AnalyticsLogsView';
-import DeploymentBlueprintView from './components/DeploymentBlueprintView';
+import NodeSettingsLiveCamView from './components/NodeSettingsLiveCamView';
 import TeamView from './components/TeamView';
+
+const AUTH_STORAGE_KEY = 'wildguard_auth_session_v1';
+
+interface PersistedAuthSession {
+  token: string;
+  user: AuthUser;
+}
+
+function loadPersistedSession(): PersistedAuthSession | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(AUTH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedAuthSession>;
+    if (
+      parsed &&
+      typeof parsed.token === 'string' &&
+      parsed.token.length > 10 &&
+      parsed.user &&
+      typeof parsed.user.username === 'string'
+    ) {
+      return {
+        token: parsed.token,
+        user: {
+          id: String(parsed.user.id || 'user'),
+          username: String(parsed.user.username),
+          name: String(parsed.user.name || parsed.user.username),
+          role: parsed.user.role === 'ADMIN' ? 'ADMIN' : 'CIVILIAN',
+        },
+      };
+    }
+  } catch {
+    // Ignore storage read errors (e.g. private browsing restrictions)
+  }
+  return null;
+}
+
+function savePersistedSession(session: PersistedAuthSession | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!session) {
+      window.localStorage.removeItem(AUTH_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
+    }
+  } catch {
+    // Ignore storage write errors
+  }
+}
 
 const NAV_ITEMS: Array<{
   id: ActiveView;
@@ -23,14 +72,15 @@ const NAV_ITEMS: Array<{
   { id: 'operations', label: 'Live Operations' },
   { id: 'test-lab', label: 'AI Test Lab' },
   { id: 'analytics', label: 'Analytics & Logs' },
-  { id: 'deliverables', label: 'Firmware' },
+  { id: 'node-cam', label: 'Node Settings & Live Cam' },
   { id: 'team', label: 'Team' },
 ];
 
 export default function App() {
-  // Auth session token kept strictly in React memory (never localStorage/sessionStorage)
-  const [authToken, setAuthToken] = useState<string | null>(null);
-  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  // Hydrate persisted session synchronously from localStorage so mobile "Desktop Site" reloads never drop login
+  const [initialSession] = useState<PersistedAuthSession | null>(() => loadPersistedSession());
+  const [authToken, setAuthToken] = useState<string | null>(() => initialSession?.token ?? null);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(() => initialSession?.user ?? null);
 
   const [activeView, setActiveView] = useState<ActiveView>('operations');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -49,11 +99,41 @@ export default function App() {
   authTokenRef.current = authToken;
 
   const handleSignOut = useCallback(() => {
+    savePersistedSession(null);
     setAuthToken(null);
     setAuthUser(null);
     setActiveView('operations');
     setMobileMenuOpen(false);
   }, []);
+
+  // Verify hydrated session token in background so expired tokens cleanly sign out
+  useEffect(() => {
+    if (!authToken) return;
+    let cancelled = false;
+    fetch('/api/auth/verify', {
+      headers: { Authorization: `Bearer ${authToken}` },
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.status === 401) {
+          handleSignOut();
+          return null;
+        }
+        return res.ok ? res.json() : null;
+      })
+      .then((data) => {
+        if (cancelled || !data?.user) return;
+        const verifiedUser = data.user as AuthUser;
+        setAuthUser(verifiedUser);
+        savePersistedSession({ token: authToken, user: verifiedUser });
+      })
+      .catch(() => {
+        // Keep cached session on transient offline reload
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken, handleSignOut]);
 
   const authHeaders = useCallback((): Record<string, string> => {
     const token = authTokenRef.current;
@@ -71,9 +151,14 @@ export default function App() {
         })
         .catch(() => {});
 
+      // Always fetch nodes via /api/nodes so server-side 130s fail-safe dead-node detection executes
+      const nodesPromise = fetch('/api/nodes')
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null);
+
       if (isSupabaseBrowserConfigured && supabase) {
-        const [nodesRes, alertsRes] = await Promise.all([
-          supabase.from('nodes').select('*').order('id', { ascending: true }),
+        const [nodesApiData, alertsRes] = await Promise.all([
+          nodesPromise,
           supabase
             .from('alerts')
             .select('*')
@@ -81,20 +166,28 @@ export default function App() {
             .limit(200),
         ]);
 
-        if (!nodesRes.error && nodesRes.data) {
-          setNodes(nodesRes.data as SensorNode[]);
+        if (nodesApiData && Array.isArray(nodesApiData.nodes)) {
+          setNodes(nodesApiData.nodes as SensorNode[]);
+        } else {
+          const fallbackNodes = await supabase
+            .from('nodes')
+            .select('id, name, latitude, longitude, battery_voltage, status, last_seen, wifi_rssi, flash_enabled, live_stream_enabled, latest_frame_at')
+            .order('id', { ascending: true });
+          if (!fallbackNodes.error && fallbackNodes.data) {
+            setNodes(fallbackNodes.data as SensorNode[]);
+          }
         }
+
         if (!alertsRes.error && alertsRes.data) {
           setAlerts(alertsRes.data as WildlifeAlert[]);
         }
       } else {
-        const [nodesResp, alertsResp] = await Promise.all([
-          fetch('/api/nodes'),
+        const [nodesApiData, alertsResp] = await Promise.all([
+          nodesPromise,
           fetch('/api/alerts'),
         ]);
-        if (nodesResp.ok) {
-          const data = await nodesResp.json();
-          setNodes((data.nodes || []) as SensorNode[]);
+        if (nodesApiData && Array.isArray(nodesApiData.nodes)) {
+          setNodes(nodesApiData.nodes as SensorNode[]);
         }
         if (alertsResp.ok) {
           const data = await alertsResp.json();
@@ -112,6 +205,17 @@ export default function App() {
     if (!authToken) return;
     setLoading(true);
     fetchAllData();
+
+    const nodePollTimer = window.setInterval(() => {
+      fetch('/api/nodes')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data && Array.isArray(data.nodes)) {
+            setNodes(data.nodes as SensorNode[]);
+          }
+        })
+        .catch(() => {});
+    }, 30_000);
 
     if (isSupabaseBrowserConfigured && supabase) {
       const client = supabase;
@@ -161,6 +265,7 @@ export default function App() {
         .subscribe();
 
       return () => {
+        window.clearInterval(nodePollTimer);
         client.removeChannel(channel);
       };
     }
@@ -222,6 +327,7 @@ export default function App() {
     eventSource.addEventListener('alerts_bulk_deleted', onBulkDeleted);
 
     return () => {
+      window.clearInterval(nodePollTimer);
       eventSource.removeEventListener('alert_inserted', onInserted);
       eventSource.removeEventListener('alert_updated', onUpdated);
       eventSource.removeEventListener('alert_deleted', onDeleted);
@@ -357,6 +463,7 @@ export default function App() {
     return (
       <LoginView
         onAuthenticated={(token, user) => {
+          savePersistedSession({ token, user });
           setAuthToken(token);
           setAuthUser(user);
           setActiveView('operations');
@@ -542,11 +649,13 @@ export default function App() {
             onAcknowledgeAlert={handleAcknowledgeAlert}
             onDeleteAlert={handleDeleteAlert}
             onNavigateTestLab={() => setActiveView('test-lab')}
+            onNavigateNodeCam={isAdmin ? () => setActiveView('node-cam') : undefined}
           />
         )}
 
         {activeView === 'test-lab' && isAdmin && (
           <ModelTestLabView
+            authToken={authToken}
             nodes={nodes}
             health={health}
             onAlertCreated={() => fetchAllData()}
@@ -563,7 +672,14 @@ export default function App() {
           />
         )}
 
-        {activeView === 'deliverables' && isAdmin && <DeploymentBlueprintView />}
+        {activeView === 'node-cam' && isAdmin && (
+          <NodeSettingsLiveCamView
+            authToken={authToken}
+            nodes={nodes}
+            onNodesChanged={() => fetchAllData()}
+            onSessionExpired={handleSignOut}
+          />
+        )}
 
         {activeView === 'team' && (
           <TeamView
