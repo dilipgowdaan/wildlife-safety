@@ -8,30 +8,30 @@ import type { TeamMember } from '../types/wildlife';
 export const DEFAULT_TEAM_MEMBERS: TeamMember[] = [
   {
     id: 'member-1',
-    name: 'Team Member 1',
+    name: 'Thanushree TV',
     role: 'Embedded Systems & ESP32 Firmware',
-    identifier: 'USN / ID 01',
+    identifier: 'Lateral Entry',
     focus: 'ESP32 DevKit V1 state machine, PIR + HC-SR04 sensor fusion, LCD & roadside alert hardware.',
   },
   {
     id: 'member-2',
-    name: 'Team Member 2',
+    name: 'Shravani',
     role: 'Computer Vision & AI Pipeline',
-    identifier: 'USN / ID 02',
+    identifier: '1VI24EC134',
     focus: 'ESP32-CAM VGA capture pipeline, Gemini Vision detection tuning, and bounding-box inference optimization.',
   },
   {
     id: 'member-3',
-    name: 'Team Member 3',
+    name: 'Thanushree S',
     role: 'Full-Stack Dashboard & Cloud Backend',
-    identifier: 'USN / ID 03',
+    identifier: '1VI24EC129',
     focus: 'React operations console, Leaflet corridor map, Supabase Realtime schema, and Vercel serverless API.',
   },
   {
     id: 'member-4',
-    name: 'Team Member 4',
+    name: 'Spandana',
     role: 'Mobile Companion & Field Testing',
-    identifier: 'USN / ID 04',
+    identifier: '1VI24EC123',
     focus: 'Expo ranger mobile alerts, 20-second re-verification & 60-second GO SLOW testing, and documentation.',
   },
 ];
