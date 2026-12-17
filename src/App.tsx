@@ -7,7 +7,7 @@ import type {
   SensorNode,
   WildlifeAlert,
 } from './types/wildlife';
-import { isSupabaseBrowserConfigured, supabase } from './lib/supabase';
+import { apiUrl, isSupabaseBrowserConfigured, supabase } from './lib/supabase';
 import { playWildlifeAlarmChime } from './lib/audio';
 import LoginView from './components/LoginView';
 import LiveOperationsView from './components/LiveOperationsView';
@@ -110,7 +110,7 @@ export default function App() {
   useEffect(() => {
     if (!authToken) return;
     let cancelled = false;
-    fetch('/api/auth/verify', {
+    fetch(apiUrl('/api/auth/verify'), {
       headers: { Authorization: `Bearer ${authToken}` },
     })
       .then((res) => {
@@ -144,7 +144,7 @@ export default function App() {
     if (!authTokenRef.current) return;
     if (isManualRefresh) setRefreshing(true);
     try {
-      fetch('/api/health')
+      fetch(apiUrl('/api/health'))
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
           if (data) setHealth(data as HealthResponse);
@@ -152,7 +152,7 @@ export default function App() {
         .catch(() => {});
 
       // Always fetch nodes via /api/nodes so server-side 130s fail-safe dead-node detection executes
-      const nodesPromise = fetch('/api/nodes')
+      const nodesPromise = fetch(apiUrl('/api/nodes'))
         .then((res) => (res.ok ? res.json() : null))
         .catch(() => null);
 
@@ -171,7 +171,9 @@ export default function App() {
         } else {
           const fallbackNodes = await supabase
             .from('nodes')
-            .select('id, name, latitude, longitude, battery_voltage, status, last_seen, wifi_rssi, flash_enabled, live_stream_enabled, latest_frame_at')
+            .select(
+              'id, name, latitude, longitude, battery_voltage, status, last_seen, wifi_rssi, flash_enabled, live_stream_enabled, latest_frame_at, road_state, active_species, state_command_seq, override_enabled, override_green, override_white, override_red, override_buzzer, override_lcd_enabled, override_lcd_line1, override_lcd_line2, lcd_scroll_speed_ms, stream_profile'
+            )
             .order('id', { ascending: true });
           if (!fallbackNodes.error && fallbackNodes.data) {
             setNodes(fallbackNodes.data as SensorNode[]);
@@ -184,7 +186,7 @@ export default function App() {
       } else {
         const [nodesApiData, alertsResp] = await Promise.all([
           nodesPromise,
-          fetch('/api/alerts'),
+          fetch(apiUrl('/api/alerts')),
         ]);
         if (nodesApiData && Array.isArray(nodesApiData.nodes)) {
           setNodes(nodesApiData.nodes as SensorNode[]);
@@ -207,7 +209,7 @@ export default function App() {
     fetchAllData();
 
     const nodePollTimer = window.setInterval(() => {
-      fetch('/api/nodes')
+      fetch(apiUrl('/api/nodes'))
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
           if (data && Array.isArray(data.nodes)) {
@@ -270,7 +272,7 @@ export default function App() {
       };
     }
 
-    const eventSource = new EventSource('/api/events');
+    const eventSource = new EventSource(apiUrl('/api/events'));
     const onInserted = (event: MessageEvent) => {
       try {
         const incoming = JSON.parse(event.data) as WildlifeAlert;
@@ -321,10 +323,15 @@ export default function App() {
       }
     };
 
+    const onNodeSettingsUpdated = () => {
+      fetchAllData();
+    };
+
     eventSource.addEventListener('alert_inserted', onInserted);
     eventSource.addEventListener('alert_updated', onUpdated);
     eventSource.addEventListener('alert_deleted', onDeleted);
     eventSource.addEventListener('alerts_bulk_deleted', onBulkDeleted);
+    eventSource.addEventListener('node_settings_updated', onNodeSettingsUpdated);
 
     return () => {
       window.clearInterval(nodePollTimer);
@@ -332,41 +339,22 @@ export default function App() {
       eventSource.removeEventListener('alert_updated', onUpdated);
       eventSource.removeEventListener('alert_deleted', onDeleted);
       eventSource.removeEventListener('alerts_bulk_deleted', onBulkDeleted);
+      eventSource.removeEventListener('node_settings_updated', onNodeSettingsUpdated);
       eventSource.close();
     };
   }, [authToken, fetchAllData]);
 
+  // Always route alert acknowledgement through backend so nodes.road_state & state_command_seq sync to ESP32 hardware
   const handleAcknowledgeAlert = useCallback(
     async (alertId: string) => {
-      if (isSupabaseBrowserConfigured && supabase) {
-        let { error } = await supabase
-          .from('alerts')
-          .update({ status: 'CLEARED', caution_until: null })
-          .eq('id', alertId);
-
-        if (error && (error.code === '42703' || error.code === 'PGRST204' || error.message.includes('caution_until'))) {
-          const fallback = await supabase
-            .from('alerts')
-            .update({ status: 'CLEARED' })
-            .eq('id', alertId);
-          error = fallback.error;
+      const res = await fetch(
+        apiUrl(`/api/alerts/${encodeURIComponent(alertId)}/acknowledge`),
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: JSON.stringify({ status: 'CLEARED' }),
         }
-
-        if (!error) {
-          setAlerts((prev) =>
-            prev.map((a) =>
-              a.id === alertId ? { ...a, status: 'CLEARED', caution_until: null } : a
-            )
-          );
-        }
-        return;
-      }
-
-      const res = await fetch(`/api/alerts/${encodeURIComponent(alertId)}/acknowledge`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({ status: 'CLEARED' }),
-      });
+      );
       if (res.status === 401) {
         handleSignOut();
         return;
@@ -377,9 +365,40 @@ export default function App() {
             a.id === alertId ? { ...a, status: 'CLEARED', caution_until: null } : a
           )
         );
+        await fetchAllData();
       }
     },
-    [authHeaders, handleSignOut]
+    [authHeaders, fetchAllData, handleSignOut]
+  );
+
+  // Admin-only: force clear all open alerts for a node & push road_state = SAFE immediately
+  const handleAdminClearNode = useCallback(
+    async (nodeId: string) => {
+      const res = await fetch(
+        apiUrl(`/api/nodes/${encodeURIComponent(nodeId)}/admin-clear`),
+        {
+          method: 'POST',
+          headers: authHeaders(),
+        }
+      );
+      if (res.status === 401) {
+        handleSignOut();
+        return;
+      }
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Failed to force clear ${nodeId}.`);
+      }
+      setAlerts((prev) =>
+        prev.map((a) =>
+          a.node_id === nodeId && (a.status === 'ACTIVE' || a.status === 'CAUTION')
+            ? { ...a, status: 'CLEARED', caution_until: null }
+            : a
+        )
+      );
+      await fetchAllData();
+    },
+    [authHeaders, fetchAllData, handleSignOut]
   );
 
   // Safety net: auto-clear any CAUTION alert whose 60s countdown has elapsed (Admin sessions only)
@@ -411,10 +430,10 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [authToken, isAdmin, alerts, handleAcknowledgeAlert]);
 
-  // Always routes through backend so BOTH the Supabase DB row AND the Supabase Storage photo are deleted
+  // Always routes through backend so BOTH the Supabase DB row, Storage photo, and node road_state update
   const handleDeleteAlert = useCallback(
     async (alertId: string) => {
-      const res = await fetch(`/api/alerts/${encodeURIComponent(alertId)}`, {
+      const res = await fetch(apiUrl(`/api/alerts/${encodeURIComponent(alertId)}`), {
         method: 'DELETE',
         headers: authHeaders(),
       });
@@ -427,13 +446,14 @@ export default function App() {
         throw new Error(errData.error || 'Failed to delete alert.');
       }
       setAlerts((prev) => prev.filter((a) => a.id !== alertId));
+      await fetchAllData();
     },
-    [authHeaders, handleSignOut]
+    [authHeaders, fetchAllData, handleSignOut]
   );
 
   const handleBulkDeleteAlerts = useCallback(
     async (payload: { ids?: string[]; scope?: 'cleared' | 'all' }) => {
-      const res = await fetch('/api/alerts/bulk-delete', {
+      const res = await fetch(apiUrl('/api/alerts/bulk-delete'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify(payload),
@@ -453,9 +473,10 @@ export default function App() {
       };
       const removed = new Set(data.ids || []);
       setAlerts((prev) => prev.filter((a) => !removed.has(a.id)));
+      await fetchAllData();
       return data;
     },
-    [authHeaders, handleSignOut]
+    [authHeaders, fetchAllData, handleSignOut]
   );
 
   // Render full-screen aesthetic login page before accessing the dashboard
@@ -647,6 +668,7 @@ export default function App() {
             soundEnabled={soundEnabled}
             onToggleSound={() => setSoundEnabled((prev) => !prev)}
             onAcknowledgeAlert={handleAcknowledgeAlert}
+            onAdminClearNode={isAdmin ? handleAdminClearNode : undefined}
             onDeleteAlert={handleDeleteAlert}
             onNavigateTestLab={() => setActiveView('test-lab')}
             onNavigateNodeCam={isAdmin ? () => setActiveView('node-cam') : undefined}
@@ -677,6 +699,7 @@ export default function App() {
             authToken={authToken}
             nodes={nodes}
             onNodesChanged={() => fetchAllData()}
+            onAdminClearNode={handleAdminClearNode}
             onSessionExpired={handleSignOut}
           />
         )}

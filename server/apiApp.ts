@@ -36,7 +36,47 @@ interface BBoxPrediction {
   height: number;
 }
 
-interface NodeRecord {
+type StreamProfile = 'FAST' | 'BALANCED' | 'SHARP';
+type RoadState = 'SAFE' | 'ALERT' | 'CAUTION';
+
+interface NodeSyncState {
+  flash_enabled: boolean;
+  live_stream_enabled: boolean;
+  stream_profile: StreamProfile;
+  road_state: RoadState;
+  active_species: string | null;
+  state_command_seq: number;
+  override_enabled: boolean;
+  override_green: boolean;
+  override_white: boolean;
+  override_red: boolean;
+  override_buzzer: boolean;
+  override_lcd_enabled: boolean;
+  override_lcd_line1: string;
+  override_lcd_line2: string;
+  lcd_scroll_speed_ms: number;
+}
+
+interface NodeSyncPayload {
+  ok: true;
+  flash_enabled: boolean;
+  live_stream: boolean;
+  stream_profile: StreamProfile;
+  road_state: RoadState;
+  active_species: string | null;
+  state_command_seq: number;
+  override_enabled: boolean;
+  override_green: boolean;
+  override_white: boolean;
+  override_red: boolean;
+  override_buzzer: boolean;
+  override_lcd_enabled: boolean;
+  override_lcd_line1: string;
+  override_lcd_line2: string;
+  lcd_scroll_speed_ms: number;
+}
+
+interface NodeRecord extends NodeSyncState {
   id: string;
   name: string;
   latitude: number;
@@ -45,8 +85,6 @@ interface NodeRecord {
   status: 'ONLINE' | 'OFFLINE' | 'MAINTENANCE';
   last_seen: string;
   wifi_rssi: number;
-  flash_enabled: boolean;
-  live_stream_enabled: boolean;
   latest_frame_base64?: string | null;
   latest_frame_at?: string | null;
   is_virtual?: boolean;
@@ -593,9 +631,94 @@ function isMissingNodeFeatureColumnError(error: { code?: string; message?: strin
     msg.includes('flash_enabled') ||
     msg.includes('live_stream_enabled') ||
     msg.includes('latest_frame_base64') ||
-    msg.includes('latest_frame_at')
+    msg.includes('latest_frame_at') ||
+    msg.includes('road_state') ||
+    msg.includes('active_species') ||
+    msg.includes('state_command_seq') ||
+    msg.includes('override_enabled') ||
+    msg.includes('override_green') ||
+    msg.includes('override_white') ||
+    msg.includes('override_red') ||
+    msg.includes('override_buzzer') ||
+    msg.includes('override_lcd_enabled') ||
+    msg.includes('override_lcd_line1') ||
+    msg.includes('override_lcd_line2') ||
+    msg.includes('lcd_scroll_speed_ms') ||
+    msg.includes('stream_profile')
   );
 }
+
+function normalizeStreamProfile(raw: unknown): StreamProfile {
+  const val = String(raw || '').trim().toUpperCase();
+  if (val === 'FAST' || val === 'BALANCED' || val === 'SHARP') return val;
+  return 'BALANCED';
+}
+
+function normalizeRoadState(raw: unknown): RoadState {
+  const val = String(raw || '').trim().toUpperCase();
+  if (val === 'ALERT' || val === 'CAUTION' || val === 'SAFE') return val;
+  return 'SAFE';
+}
+
+function normalizeLcdLine(raw: unknown): string {
+  return String(raw ?? '').replace(/[\r\n\t]+/g, ' ').slice(0, 100);
+}
+
+function normalizeScrollSpeed(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 350;
+  return Math.round(Math.min(Math.max(num, 150), 1000));
+}
+
+function defaultNodeSyncState(): NodeSyncState {
+  return {
+    flash_enabled: false,
+    live_stream_enabled: false,
+    stream_profile: 'BALANCED',
+    road_state: 'SAFE',
+    active_species: null,
+    state_command_seq: 0,
+    override_enabled: false,
+    override_green: false,
+    override_white: false,
+    override_red: false,
+    override_buzzer: false,
+    override_lcd_enabled: false,
+    override_lcd_line1: '',
+    override_lcd_line2: '',
+    lcd_scroll_speed_ms: 350,
+  };
+}
+
+function toNodeSyncPayload(state: NodeSyncState): NodeSyncPayload {
+  return {
+    ok: true,
+    flash_enabled: state.flash_enabled,
+    live_stream: state.live_stream_enabled,
+    stream_profile: state.stream_profile,
+    road_state: state.road_state,
+    active_species: state.active_species,
+    state_command_seq: state.state_command_seq,
+    override_enabled: state.override_enabled,
+    override_green: state.override_green,
+    override_white: state.override_white,
+    override_red: state.override_red,
+    override_buzzer: state.override_buzzer,
+    override_lcd_enabled: state.override_lcd_enabled,
+    override_lcd_line1: state.override_lcd_line1,
+    override_lcd_line2: state.override_lcd_line2,
+    lcd_scroll_speed_ms: state.lcd_scroll_speed_ms,
+  };
+}
+
+const NODE_SELECT_FULL =
+  'id, name, latitude, longitude, battery_voltage, status, last_seen, wifi_rssi, flash_enabled, live_stream_enabled, latest_frame_at, road_state, active_species, state_command_seq, override_enabled, override_green, override_white, override_red, override_buzzer, override_lcd_enabled, override_lcd_line1, override_lcd_line2, lcd_scroll_speed_ms, stream_profile';
+const NODE_SELECT_SEC9 =
+  'id, name, latitude, longitude, battery_voltage, status, last_seen, wifi_rssi, flash_enabled, live_stream_enabled, latest_frame_at';
+const NODE_SELECT_BASE =
+  'id, name, latitude, longitude, battery_voltage, status, last_seen';
+const NODE_SYNC_SELECT_FULL =
+  'flash_enabled, live_stream_enabled, stream_profile, road_state, active_species, state_command_seq, override_enabled, override_green, override_white, override_red, override_buzzer, override_lcd_enabled, override_lcd_line1, override_lcd_line2, lcd_scroll_speed_ms';
 
 const sessionNodes: NodeRecord[] = [
   {
@@ -607,8 +730,7 @@ const sessionNodes: NodeRecord[] = [
     status: 'ONLINE',
     last_seen: new Date().toISOString(),
     wifi_rssi: -58,
-    flash_enabled: false,
-    live_stream_enabled: false,
+    ...defaultNodeSyncState(),
     latest_frame_base64: null,
     latest_frame_at: null,
   },
@@ -621,15 +743,14 @@ const sessionNodes: NodeRecord[] = [
     status: 'ONLINE',
     last_seen: new Date().toISOString(),
     wifi_rssi: -64,
-    flash_enabled: false,
-    live_stream_enabled: false,
+    ...defaultNodeSyncState(),
     latest_frame_base64: null,
     latest_frame_at: null,
   },
 ];
 
-// Lightweight in-memory mirror for live stream frames & node settings when DB migration hasn't run yet
-const nodeSettingsCache = new Map<string, { flash_enabled: boolean; live_stream_enabled: boolean }>();
+// Lightweight in-memory mirror for live stream frames & node sync settings when DB migration hasn't run yet
+const nodeSyncStateCache = new Map<string, NodeSyncState>();
 const nodeStreamFrameCache = new Map<string, { image_base64: string; updated_at: string }>();
 
 const sessionAlerts: AlertRecord[] = [];
@@ -692,6 +813,7 @@ export function createApiApp(): Express {
       req.path.startsWith('/auth') ||
       (req.path.startsWith('/alerts') && req.method !== 'GET') ||
       (req.path.endsWith('/settings') && req.method === 'PATCH') ||
+      (req.path.endsWith('/admin-clear') && req.method === 'POST') ||
       (req.path.endsWith('/stream-frame') && req.method === 'GET');
 
     if (!isAuthOrProtected) {
@@ -1194,34 +1316,182 @@ export function createApiApp(): Express {
     });
   });
 
-  async function getNodeFlags(nodeId: string): Promise<{ flash_enabled: boolean; live_stream: boolean }> {
-    const cached = nodeSettingsCache.get(nodeId);
+  function mergeSyncStateFromRow(
+    nodeId: string,
+    row?: Record<string, unknown> | null
+  ): NodeSyncState {
+    const cached = nodeSyncStateCache.get(nodeId);
+    const localNode = sessionNodes.find((n) => n.id === nodeId);
+    const base = cached ?? (localNode ? { ...localNode } : defaultNodeSyncState());
+    if (!row) return { ...base };
+
+    const merged: NodeSyncState = {
+      flash_enabled:
+        typeof row.flash_enabled === 'boolean' ? row.flash_enabled : base.flash_enabled,
+      live_stream_enabled:
+        typeof row.live_stream_enabled === 'boolean'
+          ? row.live_stream_enabled
+          : base.live_stream_enabled,
+      stream_profile:
+        row.stream_profile !== undefined
+          ? normalizeStreamProfile(row.stream_profile)
+          : base.stream_profile,
+      road_state:
+        row.road_state !== undefined ? normalizeRoadState(row.road_state) : base.road_state,
+      active_species:
+        row.active_species !== undefined
+          ? row.active_species
+            ? String(row.active_species)
+            : null
+          : base.active_species,
+      state_command_seq:
+        row.state_command_seq !== undefined && Number.isFinite(Number(row.state_command_seq))
+          ? Math.max(0, Math.round(Number(row.state_command_seq)))
+          : base.state_command_seq,
+      override_enabled:
+        typeof row.override_enabled === 'boolean'
+          ? row.override_enabled
+          : base.override_enabled,
+      override_green:
+        typeof row.override_green === 'boolean' ? row.override_green : base.override_green,
+      override_white:
+        typeof row.override_white === 'boolean' ? row.override_white : base.override_white,
+      override_red:
+        typeof row.override_red === 'boolean' ? row.override_red : base.override_red,
+      override_buzzer:
+        typeof row.override_buzzer === 'boolean' ? row.override_buzzer : base.override_buzzer,
+      override_lcd_enabled:
+        typeof row.override_lcd_enabled === 'boolean'
+          ? row.override_lcd_enabled
+          : base.override_lcd_enabled,
+      override_lcd_line1:
+        row.override_lcd_line1 !== undefined
+          ? normalizeLcdLine(row.override_lcd_line1)
+          : base.override_lcd_line1,
+      override_lcd_line2:
+        row.override_lcd_line2 !== undefined
+          ? normalizeLcdLine(row.override_lcd_line2)
+          : base.override_lcd_line2,
+      lcd_scroll_speed_ms:
+        row.lcd_scroll_speed_ms !== undefined
+          ? normalizeScrollSpeed(row.lcd_scroll_speed_ms)
+          : base.lcd_scroll_speed_ms,
+    };
+
+    nodeSyncStateCache.set(nodeId, merged);
+    if (localNode) {
+      Object.assign(localNode, merged);
+    }
+    return merged;
+  }
+
+  async function getNodeSyncState(nodeId: string): Promise<NodeSyncState> {
     if (supabaseAdmin) {
-      const { data, error } = await supabaseAdmin
+      let queryRes = await supabaseAdmin
         .from('nodes')
-        .select('flash_enabled, live_stream_enabled')
+        .select(NODE_SYNC_SELECT_FULL)
         .eq('id', nodeId)
         .maybeSingle();
-      if (!error && data) {
-        const flags = {
-          flash_enabled: Boolean((data as Record<string, unknown>).flash_enabled),
-          live_stream: Boolean((data as Record<string, unknown>).live_stream_enabled),
-        };
-        nodeSettingsCache.set(nodeId, {
-          flash_enabled: flags.flash_enabled,
-          live_stream_enabled: flags.live_stream,
-        });
-        return flags;
+
+      if (queryRes.error && isMissingNodeFeatureColumnError(queryRes.error)) {
+        queryRes = (await supabaseAdmin
+          .from('nodes')
+          .select('flash_enabled, live_stream_enabled')
+          .eq('id', nodeId)
+          .maybeSingle()) as unknown as typeof queryRes;
+      }
+
+      if (!queryRes.error && queryRes.data) {
+        return mergeSyncStateFromRow(nodeId, queryRes.data as Record<string, unknown>);
       }
     }
-    if (cached) {
-      return { flash_enabled: cached.flash_enabled, live_stream: cached.live_stream_enabled };
-    }
-    const localNode = sessionNodes.find((n) => n.id === nodeId);
-    return {
-      flash_enabled: Boolean(localNode?.flash_enabled),
-      live_stream: Boolean(localNode?.live_stream_enabled),
+    return mergeSyncStateFromRow(nodeId, null);
+  }
+
+  async function buildNodeSyncPayload(nodeId: string): Promise<NodeSyncPayload> {
+    const state = await getNodeSyncState(nodeId);
+    return toNodeSyncPayload(state);
+  }
+
+  async function syncNodeRoadState(
+    nodeId: string,
+    roadState: RoadState,
+    activeSpecies: string | null
+  ): Promise<NodeSyncPayload> {
+    const current = await getNodeSyncState(nodeId);
+    const nextState: NodeSyncState = {
+      ...current,
+      road_state: roadState,
+      active_species: roadState === 'SAFE' ? null : activeSpecies,
+      state_command_seq: current.state_command_seq + 1,
     };
+
+    nodeSyncStateCache.set(nodeId, nextState);
+    const localNode = sessionNodes.find((n) => n.id === nodeId);
+    if (localNode) {
+      Object.assign(localNode, nextState);
+    }
+
+    if (supabaseAdmin) {
+      const { error } = await supabaseAdmin
+        .from('nodes')
+        .update({
+          road_state: nextState.road_state,
+          active_species: nextState.active_species,
+          state_command_seq: nextState.state_command_seq,
+        })
+        .eq('id', nodeId);
+
+      if (error && !isMissingNodeFeatureColumnError(error)) {
+        // Non-fatal sync warning handled by cache
+      }
+    }
+
+    const payload = toNodeSyncPayload(nextState);
+    broadcastSse('node_settings_updated', { node_id: nodeId, ...payload });
+    return payload;
+  }
+
+  async function reevaluateNodeRoadStateFromAlerts(nodeId: string): Promise<NodeSyncPayload> {
+    if (!nodeId) return buildNodeSyncPayload('NODE-01');
+
+    if (supabaseAdmin) {
+      const { data: openAlerts } = await supabaseAdmin
+        .from('alerts')
+        .select('status, species')
+        .eq('node_id', nodeId)
+        .in('status', ['ACTIVE', 'CAUTION'])
+        .order('created_at', { ascending: false })
+        .limit(10);
+
+      const rows = (openAlerts || []) as Array<{ status?: string; species?: string }>;
+      const topActive = rows.find((r) => r.status === 'ACTIVE');
+      if (topActive) {
+        return syncNodeRoadState(nodeId, 'ALERT', topActive.species ? String(topActive.species) : 'Wildlife');
+      }
+      const topCaution = rows.find((r) => r.status === 'CAUTION');
+      if (topCaution) {
+        return syncNodeRoadState(
+          nodeId,
+          'CAUTION',
+          topCaution.species ? String(topCaution.species) : 'Wildlife'
+        );
+      }
+      return syncNodeRoadState(nodeId, 'SAFE', null);
+    }
+
+    const openLocal = sessionAlerts.filter(
+      (a) => a.node_id === nodeId && (a.status === 'ACTIVE' || a.status === 'CAUTION')
+    );
+    const topActive = openLocal.find((a) => a.status === 'ACTIVE');
+    if (topActive) {
+      return syncNodeRoadState(nodeId, 'ALERT', topActive.species);
+    }
+    const topCaution = openLocal.find((a) => a.status === 'CAUTION');
+    if (topCaution) {
+      return syncNodeRoadState(nodeId, 'CAUTION', topCaution.species);
+    }
+    return syncNodeRoadState(nodeId, 'SAFE', null);
   }
 
   async function applyDeadNodeCheck(rawNodes: Array<Record<string, unknown>>, persistToDb: boolean): Promise<NodeRecord[]> {
@@ -1230,15 +1500,7 @@ export function createApiApp(): Express {
     const normalized: NodeRecord[] = rawNodes.map((row) => {
       const id = String(row.id || '');
       const isVirtual = VIRTUAL_NODE_IDS.has(id);
-      const cachedSettings = nodeSettingsCache.get(id);
-      const flashEnabled =
-        typeof row.flash_enabled === 'boolean'
-          ? row.flash_enabled
-          : Boolean(cachedSettings?.flash_enabled);
-      const liveStreamEnabled =
-        typeof row.live_stream_enabled === 'boolean'
-          ? row.live_stream_enabled
-          : Boolean(cachedSettings?.live_stream_enabled);
+      const syncState = mergeSyncStateFromRow(id, row);
 
       if (isVirtual) {
         // Virtual simulator node stays continuously online with realistic rolling heartbeat & Wi-Fi RSSI
@@ -1254,8 +1516,7 @@ export function createApiApp(): Express {
           status: 'ONLINE',
           last_seen: simLastSeen,
           wifi_rssi: simRssi,
-          flash_enabled: flashEnabled,
-          live_stream_enabled: liveStreamEnabled,
+          ...syncState,
           latest_frame_at: row.latest_frame_at ? String(row.latest_frame_at) : null,
           is_virtual: true,
         };
@@ -1284,8 +1545,7 @@ export function createApiApp(): Express {
         status,
         last_seen: lastSeen,
         wifi_rssi: Number.isFinite(Number(row.wifi_rssi)) ? Math.round(Number(row.wifi_rssi)) : -60,
-        flash_enabled: flashEnabled,
-        live_stream_enabled: liveStreamEnabled,
+        ...syncState,
         latest_frame_at: row.latest_frame_at ? String(row.latest_frame_at) : null,
         is_virtual: false,
       };
@@ -1306,14 +1566,21 @@ export function createApiApp(): Express {
     if (supabaseAdmin) {
       let queryRes = await supabaseAdmin
         .from('nodes')
-        .select('id, name, latitude, longitude, battery_voltage, status, last_seen, wifi_rssi, flash_enabled, live_stream_enabled, latest_frame_at')
+        .select(NODE_SELECT_FULL)
         .order('id', { ascending: true });
 
       if (queryRes.error && isMissingNodeFeatureColumnError(queryRes.error)) {
-        queryRes = await supabaseAdmin
+        queryRes = (await supabaseAdmin
           .from('nodes')
-          .select('id, name, latitude, longitude, battery_voltage, status, last_seen')
-          .order('id', { ascending: true }) as unknown as typeof queryRes;
+          .select(NODE_SELECT_SEC9)
+          .order('id', { ascending: true })) as unknown as typeof queryRes;
+
+        if (queryRes.error && isMissingNodeFeatureColumnError(queryRes.error)) {
+          queryRes = (await supabaseAdmin
+            .from('nodes')
+            .select(NODE_SELECT_BASE)
+            .order('id', { ascending: true })) as unknown as typeof queryRes;
+        }
       }
 
       if (!queryRes.error) {
@@ -1371,7 +1638,7 @@ export function createApiApp(): Express {
         .from('nodes')
         .update({ last_seen: nowIso, wifi_rssi: wifiRssi, status: 'ONLINE' })
         .eq('id', nodeId)
-        .select('id, flash_enabled, live_stream_enabled');
+        .select('id');
 
       if (updateRes.error && isMissingNodeFeatureColumnError(updateRes.error)) {
         updateRes = (await supabaseAdmin
@@ -1424,22 +1691,19 @@ export function createApiApp(): Express {
         status: 'ONLINE',
         last_seen: nowIso,
         wifi_rssi: wifiRssi,
-        flash_enabled: false,
-        live_stream_enabled: false,
+        ...defaultNodeSyncState(),
         latest_frame_base64: null,
         latest_frame_at: null,
       });
     }
 
-    const flags = await getNodeFlags(nodeId);
+    const syncPayload = await buildNodeSyncPayload(nodeId);
     res.json({
-      ok: true,
+      ...syncPayload,
       node_id: nodeId,
       status: 'ONLINE',
       wifi_rssi: wifiRssi,
       last_seen: nowIso,
-      flash_enabled: flags.flash_enabled,
-      live_stream: flags.live_stream,
     });
   });
 
@@ -1451,15 +1715,14 @@ export function createApiApp(): Express {
       return;
     }
 
-    const flags = await getNodeFlags(nodeId);
+    const syncPayload = await buildNodeSyncPayload(nodeId);
     res.json({
       node_id: nodeId,
-      flash_enabled: flags.flash_enabled,
-      live_stream: flags.live_stream,
+      ...syncPayload,
     });
   });
 
-  // PATCH /api/nodes/:node_id/settings (Admin-only remote camera controls)
+  // PATCH /api/nodes/:node_id/settings (Admin-only remote camera, LED/buzzer override, LCD & stream profile controls)
   app.patch('/api/nodes/:node_id/settings', requireAdminAuth, async (req: Request, res: Response) => {
     const nodeId = String(req.params.node_id || '').trim();
     if (!NODE_ID_REGEX.test(nodeId)) {
@@ -1467,40 +1730,146 @@ export function createApiApp(): Express {
       return;
     }
 
-    const hasFlash = typeof req.body?.flash_enabled === 'boolean';
+    const body = (req.body || {}) as Record<string, unknown>;
+    const hasFlash = typeof body.flash_enabled === 'boolean';
     const rawLive =
-      typeof req.body?.live_stream_enabled === 'boolean'
-        ? req.body.live_stream_enabled
-        : typeof req.body?.live_stream === 'boolean'
-        ? req.body.live_stream
+      typeof body.live_stream_enabled === 'boolean'
+        ? body.live_stream_enabled
+        : typeof body.live_stream === 'boolean'
+        ? body.live_stream
         : undefined;
     const hasLive = typeof rawLive === 'boolean';
+    const hasStreamProfile = typeof body.stream_profile === 'string';
+    const hasOverrideEnabled = typeof body.override_enabled === 'boolean';
+    const hasOverrideGreen = typeof body.override_green === 'boolean';
+    const hasOverrideWhite = typeof body.override_white === 'boolean';
+    const hasOverrideRed = typeof body.override_red === 'boolean';
+    const hasOverrideBuzzer = typeof body.override_buzzer === 'boolean';
+    const hasOverrideLcdEnabled = typeof body.override_lcd_enabled === 'boolean';
+    const hasOverrideLcdLine1 = typeof body.override_lcd_line1 === 'string';
+    const hasOverrideLcdLine2 = typeof body.override_lcd_line2 === 'string';
+    const hasScrollSpeed = body.lcd_scroll_speed_ms !== undefined;
+    const hasForceRoadState = typeof body.force_road_state === 'string';
 
-    if (!hasFlash && !hasLive) {
-      res.status(400).json({ error: 'Provide flash_enabled and/or live_stream_enabled boolean fields.' });
+    if (
+      !hasFlash &&
+      !hasLive &&
+      !hasStreamProfile &&
+      !hasOverrideEnabled &&
+      !hasOverrideGreen &&
+      !hasOverrideWhite &&
+      !hasOverrideRed &&
+      !hasOverrideBuzzer &&
+      !hasOverrideLcdEnabled &&
+      !hasOverrideLcdLine1 &&
+      !hasOverrideLcdLine2 &&
+      !hasScrollSpeed &&
+      !hasForceRoadState
+    ) {
+      res.status(400).json({ error: 'Provide at least one valid node setting field to update.' });
       return;
     }
 
-    const current = await getNodeFlags(nodeId);
-    const nextFlash = hasFlash ? Boolean(req.body.flash_enabled) : current.flash_enabled;
-    const nextLive = hasLive ? Boolean(rawLive) : current.live_stream;
+    const current = await getNodeSyncState(nodeId);
+    const nextState: NodeSyncState = {
+      flash_enabled: hasFlash ? Boolean(body.flash_enabled) : current.flash_enabled,
+      live_stream_enabled: hasLive ? Boolean(rawLive) : current.live_stream_enabled,
+      stream_profile: hasStreamProfile
+        ? normalizeStreamProfile(body.stream_profile)
+        : current.stream_profile,
+      road_state: current.road_state,
+      active_species: current.active_species,
+      state_command_seq: current.state_command_seq,
+      override_enabled: hasOverrideEnabled
+        ? Boolean(body.override_enabled)
+        : current.override_enabled,
+      override_green: hasOverrideGreen ? Boolean(body.override_green) : current.override_green,
+      override_white: hasOverrideWhite ? Boolean(body.override_white) : current.override_white,
+      override_red: hasOverrideRed ? Boolean(body.override_red) : current.override_red,
+      override_buzzer: hasOverrideBuzzer ? Boolean(body.override_buzzer) : current.override_buzzer,
+      override_lcd_enabled: hasOverrideLcdEnabled
+        ? Boolean(body.override_lcd_enabled)
+        : current.override_lcd_enabled,
+      override_lcd_line1: hasOverrideLcdLine1
+        ? normalizeLcdLine(body.override_lcd_line1)
+        : current.override_lcd_line1,
+      override_lcd_line2: hasOverrideLcdLine2
+        ? normalizeLcdLine(body.override_lcd_line2)
+        : current.override_lcd_line2,
+      lcd_scroll_speed_ms: hasScrollSpeed
+        ? normalizeScrollSpeed(body.lcd_scroll_speed_ms)
+        : current.lcd_scroll_speed_ms,
+    };
 
-    nodeSettingsCache.set(nodeId, {
-      flash_enabled: nextFlash,
-      live_stream_enabled: nextLive,
-    });
+    if (hasForceRoadState) {
+      const forced = normalizeRoadState(body.force_road_state);
+      nextState.road_state = forced;
+      if (forced === 'SAFE') {
+        nextState.active_species = null;
+      }
+      nextState.state_command_seq += 1;
+    }
 
+    nodeSyncStateCache.set(nodeId, nextState);
     const localNode = sessionNodes.find((n) => n.id === nodeId);
     if (localNode) {
-      localNode.flash_enabled = nextFlash;
-      localNode.live_stream_enabled = nextLive;
+      Object.assign(localNode, nextState);
+    }
+
+    if (hasForceRoadState && nextState.road_state === 'SAFE') {
+      if (supabaseAdmin) {
+        let clearAlertsRes = await supabaseAdmin
+          .from('alerts')
+          .update({ status: 'CLEARED', caution_until: null })
+          .eq('node_id', nodeId)
+          .in('status', ['ACTIVE', 'CAUTION'])
+          .select('*');
+
+        if (clearAlertsRes.error && isMissingLifecycleColumnError(clearAlertsRes.error)) {
+          clearAlertsRes = await supabaseAdmin
+            .from('alerts')
+            .update({ status: 'CLEARED' })
+            .eq('node_id', nodeId)
+            .in('status', ['ACTIVE', 'CAUTION'])
+            .select('*');
+        }
+
+        if (!clearAlertsRes.error && clearAlertsRes.data) {
+          for (const row of clearAlertsRes.data) {
+            broadcastSse('alert_updated', row);
+          }
+        }
+      } else {
+        for (const alert of sessionAlerts) {
+          if (alert.node_id === nodeId && (alert.status === 'ACTIVE' || alert.status === 'CAUTION')) {
+            alert.status = 'CLEARED';
+            alert.caution_until = null;
+            broadcastSse('alert_updated', alert);
+          }
+        }
+      }
     }
 
     let warning: string | undefined;
     if (supabaseAdmin) {
-      const updatePayload: Record<string, boolean> = {};
-      if (hasFlash) updatePayload.flash_enabled = nextFlash;
-      if (hasLive) updatePayload.live_stream_enabled = nextLive;
+      const updatePayload: Record<string, unknown> = {};
+      if (hasFlash) updatePayload.flash_enabled = nextState.flash_enabled;
+      if (hasLive) updatePayload.live_stream_enabled = nextState.live_stream_enabled;
+      if (hasStreamProfile) updatePayload.stream_profile = nextState.stream_profile;
+      if (hasOverrideEnabled) updatePayload.override_enabled = nextState.override_enabled;
+      if (hasOverrideGreen) updatePayload.override_green = nextState.override_green;
+      if (hasOverrideWhite) updatePayload.override_white = nextState.override_white;
+      if (hasOverrideRed) updatePayload.override_red = nextState.override_red;
+      if (hasOverrideBuzzer) updatePayload.override_buzzer = nextState.override_buzzer;
+      if (hasOverrideLcdEnabled) updatePayload.override_lcd_enabled = nextState.override_lcd_enabled;
+      if (hasOverrideLcdLine1) updatePayload.override_lcd_line1 = nextState.override_lcd_line1;
+      if (hasOverrideLcdLine2) updatePayload.override_lcd_line2 = nextState.override_lcd_line2;
+      if (hasScrollSpeed) updatePayload.lcd_scroll_speed_ms = nextState.lcd_scroll_speed_ms;
+      if (hasForceRoadState) {
+        updatePayload.road_state = nextState.road_state;
+        updatePayload.active_species = nextState.active_species;
+        updatePayload.state_command_seq = nextState.state_command_seq;
+      }
 
       const { error } = await supabaseAdmin
         .from('nodes')
@@ -1509,8 +1878,15 @@ export function createApiApp(): Express {
 
       if (error) {
         if (isMissingNodeFeatureColumnError(error)) {
+          // Best-effort save Section 9 fields even if Section 10 hasn't been executed yet
+          const fallbackPayload: Record<string, unknown> = {};
+          if (hasFlash) fallbackPayload.flash_enabled = nextState.flash_enabled;
+          if (hasLive) fallbackPayload.live_stream_enabled = nextState.live_stream_enabled;
+          if (Object.keys(fallbackPayload).length > 0) {
+            await supabaseAdmin.from('nodes').update(fallbackPayload).eq('id', nodeId);
+          }
           warning =
-            'Run Section 9 of supabase/schema.sql to persist flash_enabled and live_stream_enabled in Supabase.';
+            'Run Section 10 of supabase/schema.sql to persist overrides, marquee LCD, road_state, and stream profile in Supabase.';
         } else {
           res.status(502).json({ error: error.message });
           return;
@@ -1518,19 +1894,76 @@ export function createApiApp(): Express {
       }
     }
 
+    const syncPayload = toNodeSyncPayload(nextState);
     broadcastSse('node_settings_updated', {
       node_id: nodeId,
-      flash_enabled: nextFlash,
-      live_stream_enabled: nextLive,
+      live_stream_enabled: nextState.live_stream_enabled,
+      ...syncPayload,
     });
 
     res.json({
-      ok: true,
+      ...syncPayload,
       node_id: nodeId,
-      flash_enabled: nextFlash,
-      live_stream_enabled: nextLive,
-      live_stream: nextLive,
+      live_stream_enabled: nextState.live_stream_enabled,
       ...(warning ? { warning } : {}),
+    });
+  });
+
+  // POST /api/nodes/:node_id/admin-clear (Admin-only force road SAFE + clear all open alerts)
+  app.post('/api/nodes/:node_id/admin-clear', requireAdminAuth, async (req: Request, res: Response) => {
+    const nodeId = String(req.params.node_id || '').trim();
+    if (!NODE_ID_REGEX.test(nodeId)) {
+      res.status(400).json({ error: 'Invalid node_id format.' });
+      return;
+    }
+
+    let clearedRows: Array<Record<string, unknown>> = [];
+
+    if (supabaseAdmin) {
+      let clearRes = await supabaseAdmin
+        .from('alerts')
+        .update({ status: 'CLEARED', caution_until: null })
+        .eq('node_id', nodeId)
+        .in('status', ['ACTIVE', 'CAUTION'])
+        .select('*');
+
+      if (clearRes.error && isMissingLifecycleColumnError(clearRes.error)) {
+        clearRes = await supabaseAdmin
+          .from('alerts')
+          .update({ status: 'CLEARED' })
+          .eq('node_id', nodeId)
+          .in('status', ['ACTIVE', 'CAUTION'])
+          .select('*');
+      }
+
+      if (clearRes.error) {
+        res.status(502).json({ error: clearRes.error.message });
+        return;
+      }
+
+      clearedRows = (clearRes.data ?? []) as Array<Record<string, unknown>>;
+      for (const row of clearedRows) {
+        broadcastSse('alert_updated', row);
+      }
+    } else {
+      for (const alert of sessionAlerts) {
+        if (alert.node_id === nodeId && (alert.status === 'ACTIVE' || alert.status === 'CAUTION')) {
+          alert.status = 'CLEARED';
+          alert.caution_until = null;
+          clearedRows.push(alert as unknown as Record<string, unknown>);
+          broadcastSse('alert_updated', alert);
+        }
+      }
+    }
+
+    const syncPayload = await syncNodeRoadState(nodeId, 'SAFE', null);
+    res.json({
+      ...syncPayload,
+      cleared: true,
+      node_id: nodeId,
+      cleared_count: clearedRows.length,
+      state: 'SAFE',
+      alerts: clearedRows,
     });
   });
 
@@ -1564,8 +1997,9 @@ export function createApiApp(): Express {
         localNode.latest_frame_at = nowIso;
       }
 
+      let syncState: NodeSyncState | null = null;
       if (supabaseAdmin) {
-        const { error } = await supabaseAdmin
+        let upRes = await supabaseAdmin
           .from('nodes')
           .update({
             latest_frame_base64: frameBase64,
@@ -1573,23 +2007,30 @@ export function createApiApp(): Express {
             last_seen: nowIso,
             status: 'ONLINE',
           })
-          .eq('id', nodeId);
+          .eq('id', nodeId)
+          .select(NODE_SYNC_SELECT_FULL)
+          .maybeSingle();
 
-        if (error && isMissingNodeFeatureColumnError(error)) {
-          await supabaseAdmin
+        if (upRes.error && isMissingNodeFeatureColumnError(upRes.error)) {
+          const fallbackUp = await supabaseAdmin
             .from('nodes')
             .update({ last_seen: nowIso, status: 'ONLINE' })
-            .eq('id', nodeId);
+            .eq('id', nodeId)
+            .select('id')
+            .maybeSingle();
+          if (!fallbackUp.error) {
+            syncState = mergeSyncStateFromRow(nodeId, null);
+          }
+        } else if (!upRes.error && upRes.data) {
+          syncState = mergeSyncStateFromRow(nodeId, upRes.data as Record<string, unknown>);
         }
       }
 
-      const flags = await getNodeFlags(nodeId);
+      const finalSync = syncState ? toNodeSyncPayload(syncState) : await buildNodeSyncPayload(nodeId);
       res.json({
-        ok: true,
+        ...finalSync,
         node_id: nodeId,
         updated_at: nowIso,
-        flash_enabled: flags.flash_enabled,
-        live_stream: flags.live_stream,
       });
     });
   });
@@ -1602,26 +2043,45 @@ export function createApiApp(): Express {
       return;
     }
 
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
     const cachedFrame = nodeStreamFrameCache.get(nodeId);
-    const cachedSettings = nodeSettingsCache.get(nodeId);
 
     if (supabaseAdmin) {
-      const { data, error } = await supabaseAdmin
+      let queryRes = await supabaseAdmin
         .from('nodes')
-        .select('live_stream_enabled, flash_enabled, latest_frame_base64, latest_frame_at, status, last_seen, wifi_rssi')
+        .select(
+          'live_stream_enabled, flash_enabled, stream_profile, road_state, active_species, state_command_seq, latest_frame_base64, latest_frame_at, status, last_seen, wifi_rssi'
+        )
         .eq('id', nodeId)
         .maybeSingle();
 
-      if (!error && data) {
-        const row = data as Record<string, unknown>;
-        const dbBase64 = typeof row.latest_frame_base64 === 'string' && row.latest_frame_base64
-          ? row.latest_frame_base64
-          : null;
+      if (queryRes.error && isMissingNodeFeatureColumnError(queryRes.error)) {
+        queryRes = (await supabaseAdmin
+          .from('nodes')
+          .select('live_stream_enabled, flash_enabled, latest_frame_base64, latest_frame_at, status, last_seen, wifi_rssi')
+          .eq('id', nodeId)
+          .maybeSingle()) as unknown as typeof queryRes;
+      }
+
+      if (!queryRes.error && queryRes.data) {
+        const row = queryRes.data as Record<string, unknown>;
+        const sync = mergeSyncStateFromRow(nodeId, row);
+        const dbBase64 =
+          typeof row.latest_frame_base64 === 'string' && row.latest_frame_base64
+            ? row.latest_frame_base64
+            : null;
         const dbUpdatedAt = row.latest_frame_at ? String(row.latest_frame_at) : null;
         res.json({
           node_id: nodeId,
-          live_stream: Boolean(row.live_stream_enabled),
-          flash_enabled: Boolean(row.flash_enabled),
+          live_stream: sync.live_stream_enabled,
+          flash_enabled: sync.flash_enabled,
+          stream_profile: sync.stream_profile,
+          road_state: sync.road_state,
+          active_species: sync.active_species,
+          state_command_seq: sync.state_command_seq,
           image_base64: dbBase64 ?? cachedFrame?.image_base64 ?? null,
           updated_at: dbUpdatedAt ?? cachedFrame?.updated_at ?? null,
           status: String(row.status || 'ONLINE'),
@@ -1632,11 +2092,16 @@ export function createApiApp(): Express {
       }
     }
 
+    const sync = await getNodeSyncState(nodeId);
     const localNode = sessionNodes.find((n) => n.id === nodeId);
     res.json({
       node_id: nodeId,
-      live_stream: Boolean(cachedSettings?.live_stream_enabled ?? localNode?.live_stream_enabled),
-      flash_enabled: Boolean(cachedSettings?.flash_enabled ?? localNode?.flash_enabled),
+      live_stream: sync.live_stream_enabled,
+      flash_enabled: sync.flash_enabled,
+      stream_profile: sync.stream_profile,
+      road_state: sync.road_state,
+      active_species: sync.active_species,
+      state_command_seq: sync.state_command_seq,
       image_base64: cachedFrame?.image_base64 ?? localNode?.latest_frame_base64 ?? null,
       updated_at: cachedFrame?.updated_at ?? localNode?.latest_frame_at ?? null,
       status: localNode?.status ?? 'OFFLINE',
@@ -1696,7 +2161,12 @@ export function createApiApp(): Express {
         return;
       }
       broadcastSse('alert_updated', updateRes.data);
-      res.json({ alert: updateRes.data });
+      const affectedNodeId = String((updateRes.data as Record<string, unknown>)?.node_id || '');
+      const sync = affectedNodeId ? await reevaluateNodeRoadStateFromAlerts(affectedNodeId) : null;
+      res.json({
+        alert: updateRes.data,
+        ...(sync ? { road_state: sync.road_state, state_command_seq: sync.state_command_seq } : {}),
+      });
       return;
     }
 
@@ -1708,7 +2178,12 @@ export function createApiApp(): Express {
     existing.status = nextStatus;
     existing.caution_until = null;
     broadcastSse('alert_updated', existing);
-    res.json({ alert: existing });
+    const sync = await reevaluateNodeRoadStateFromAlerts(existing.node_id);
+    res.json({
+      alert: existing,
+      road_state: sync.road_state,
+      state_command_seq: sync.state_command_seq,
+    });
   });
 
   // POST /api/nodes/:node_id/clear (authenticated with X-Node-Key)
@@ -1753,7 +2228,9 @@ export function createApiApp(): Express {
         broadcastSse('alert_updated', row);
       }
 
+      const syncPayload = await syncNodeRoadState(nodeId, 'SAFE', null);
       res.json({
+        ...syncPayload,
         cleared: true,
         node_id: nodeId,
         cleared_count: clearedRows.length,
@@ -1779,7 +2256,9 @@ export function createApiApp(): Express {
       }
     }
 
+    const syncPayload = await syncNodeRoadState(nodeId, 'SAFE', null);
     res.json({
+      ...syncPayload,
       cleared: true,
       node_id: nodeId,
       cleared_count: clearedRows.length,
@@ -1799,7 +2278,7 @@ export function createApiApp(): Express {
     if (supabaseAdmin) {
       const { data: existing, error: fetchErr } = await supabaseAdmin
         .from('alerts')
-        .select('id, image_url')
+        .select('id, node_id, image_url')
         .eq('id', alertId)
         .maybeSingle();
 
@@ -1832,6 +2311,10 @@ export function createApiApp(): Express {
       }
 
       broadcastSse('alert_deleted', { id: alertId });
+      const affectedNodeId = String(existing.node_id || '');
+      if (affectedNodeId) {
+        await reevaluateNodeRoadStateFromAlerts(affectedNodeId);
+      }
       res.json({ deleted: true, id: alertId, storage_deleted: storageDeleted });
       return;
     }
@@ -1846,6 +2329,7 @@ export function createApiApp(): Express {
       sessionCaptures.delete(removed.image_url.replace('/api/captures/', ''));
     }
     broadcastSse('alert_deleted', { id: alertId });
+    await reevaluateNodeRoadStateFromAlerts(removed.node_id);
     res.json({ deleted: true, id: alertId, storage_deleted: true });
   });
 
@@ -1863,7 +2347,7 @@ export function createApiApp(): Express {
     }
 
     if (supabaseAdmin) {
-      let query = supabaseAdmin.from('alerts').select('id, image_url, status');
+      let query = supabaseAdmin.from('alerts').select('id, node_id, image_url, status');
       if (validIds.length > 0) {
         query = query.in('id', validIds);
       } else if (scope === 'cleared') {
@@ -1908,6 +2392,10 @@ export function createApiApp(): Express {
       }
 
       broadcastSse('alerts_bulk_deleted', { ids: idsToDelete });
+      const affectedNodes = new Set(list.map((row) => String(row.node_id || '')).filter(Boolean));
+      for (const nId of affectedNodes) {
+        await reevaluateNodeRoadStateFromAlerts(nId);
+      }
       res.json({
         deleted_count: idsToDelete.length,
         storage_deleted_count: storageDeletedCount,
@@ -1917,14 +2405,19 @@ export function createApiApp(): Express {
     }
 
     const toDelete = new Set<string>();
+    const affectedNodes = new Set<string>();
     for (const a of sessionAlerts) {
       if (validIds.length > 0) {
-        if (validIds.includes(a.id)) toDelete.add(a.id);
+        if (validIds.includes(a.id)) {
+          toDelete.add(a.id);
+          affectedNodes.add(a.node_id);
+        }
       } else if (
         scope === 'all' ||
         (scope === 'cleared' && (a.status === 'CLEARED' || a.status === 'RESOLVED'))
       ) {
         toDelete.add(a.id);
+        affectedNodes.add(a.node_id);
       }
     }
 
@@ -1939,6 +2432,9 @@ export function createApiApp(): Express {
 
     const deletedIds = Array.from(toDelete);
     broadcastSse('alerts_bulk_deleted', { ids: deletedIds });
+    for (const nId of affectedNodes) {
+      await reevaluateNodeRoadStateFromAlerts(nId);
+    }
     res.json({
       deleted_count: deletedIds.length,
       storage_deleted_count: deletedIds.length,
@@ -2160,6 +2656,7 @@ export function createApiApp(): Express {
             saveReason = isRecheck
               ? 'Re-verified ongoing crossing — updated existing ACTIVE alert'
               : 'Ongoing crossing refreshed — updated existing ACTIVE alert';
+            await syncNodeRoadState(nodeId, 'ALERT', topSpecies || 'Wildlife');
             broadcastSse('alert_updated', updateRes.data);
           } else {
             let insertRes = await supabaseAdmin
@@ -2205,6 +2702,7 @@ export function createApiApp(): Express {
             alertId = String(insertRes.data.id);
             lifecycleState = 'ACTIVE';
             saveReason = 'Uploaded to wildlife-images bucket & logged new ACTIVE alert';
+            await syncNodeRoadState(nodeId, 'ALERT', topSpecies || 'Wildlife');
             broadcastSse('alert_inserted', insertRes.data);
           }
         } else {
@@ -2231,8 +2729,7 @@ export function createApiApp(): Express {
               status: 'ONLINE',
               last_seen: nowIso,
               wifi_rssi: -60,
-              flash_enabled: false,
-              live_stream_enabled: false,
+              ...defaultNodeSyncState(),
               latest_frame_base64: null,
               latest_frame_at: null,
             });
@@ -2252,6 +2749,7 @@ export function createApiApp(): Express {
             alertId = ongoingSession.id;
             lifecycleState = 'ACTIVE';
             saveReason = 'Updated ongoing ACTIVE alert in session memory (Supabase secrets not set)';
+            await syncNodeRoadState(nodeId, 'ALERT', topSpecies || 'Wildlife');
             broadcastSse('alert_updated', ongoingSession);
           } else {
             const newAlert: AlertRecord = {
@@ -2272,6 +2770,7 @@ export function createApiApp(): Express {
             alertId = newAlert.id;
             lifecycleState = 'ACTIVE';
             saveReason = 'Stored in session memory only (Supabase server secrets not set)';
+            await syncNodeRoadState(nodeId, 'ALERT', topSpecies || 'Wildlife');
             broadcastSse('alert_inserted', newAlert);
           }
         }
@@ -2286,13 +2785,14 @@ export function createApiApp(): Express {
 
           const { data: activeRows } = await supabaseAdmin
             .from('alerts')
-            .select('id')
+            .select('id, species')
             .eq('node_id', nodeId)
             .eq('status', 'ACTIVE')
             .order('created_at', { ascending: false });
 
           if (activeRows && activeRows.length > 0) {
             const activeIds = activeRows.map((row) => String(row.id));
+            const activeSpeciesLabel = activeRows[0]?.species ? String(activeRows[0].species) : null;
             let cautionRes = await supabaseAdmin
               .from('alerts')
               .update({
@@ -2328,6 +2828,7 @@ export function createApiApp(): Express {
             savedToDb = true;
             alertId = transitioned[0] ? String(transitioned[0].id) : activeIds[0];
             saveReason = 'Animal left frame — transitioned ACTIVE alert to 60s CAUTION (GO SLOW) cooldown';
+            await syncNodeRoadState(nodeId, 'CAUTION', activeSpeciesLabel);
           }
         } else {
           const activeSessions = sessionAlerts.filter(
@@ -2345,6 +2846,7 @@ export function createApiApp(): Express {
             cautionUntil = nextCautionUntil;
             alertId = activeSessions[0].id;
             saveReason = 'Animal left frame — transitioned ACTIVE alert to 60s CAUTION (session memory)';
+            await syncNodeRoadState(nodeId, 'CAUTION', activeSessions[0].species);
           }
         }
       }

@@ -1,3 +1,6 @@
+export type StreamProfile = 'FAST' | 'BALANCED' | 'SHARP';
+export type RoadState = 'SAFE' | 'ALERT' | 'CAUTION';
+
 export interface SensorNode {
   id: string;
   name: string;
@@ -10,6 +13,19 @@ export interface SensorNode {
   flash_enabled?: boolean;
   live_stream_enabled?: boolean;
   latest_frame_at?: string | null;
+  stream_profile?: StreamProfile;
+  road_state?: RoadState;
+  active_species?: string | null;
+  state_command_seq?: number;
+  override_enabled?: boolean;
+  override_green?: boolean;
+  override_white?: boolean;
+  override_red?: boolean;
+  override_buzzer?: boolean;
+  override_lcd_enabled?: boolean;
+  override_lcd_line1?: string;
+  override_lcd_line2?: string;
+  lcd_scroll_speed_ms?: number;
   is_virtual?: boolean;
 }
 

@@ -66,6 +66,7 @@ interface LiveOperationsViewProps {
   soundEnabled: boolean;
   onToggleSound: () => void;
   onAcknowledgeAlert: (alertId: string) => Promise<void>;
+  onAdminClearNode?: (nodeId: string) => Promise<void>;
   onDeleteAlert: (alertId: string) => Promise<void>;
   onNavigateTestLab: () => void;
   onNavigateNodeCam?: () => void;
@@ -79,6 +80,7 @@ export default function LiveOperationsView({
   soundEnabled,
   onToggleSound,
   onAcknowledgeAlert,
+  onAdminClearNode,
   onDeleteAlert,
   onNavigateTestLab,
   onNavigateNodeCam,
@@ -86,6 +88,7 @@ export default function LiveOperationsView({
   const [feedFilter, setFeedFilter] = useState<'ALL' | 'ACTIVE'>('ALL');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [acknowledgingId, setAcknowledgingId] = useState<string | null>(null);
+  const [clearingNodeId, setClearingNodeId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [lightboxAlert, setLightboxAlert] = useState<WildlifeAlert | null>(null);
@@ -177,6 +180,16 @@ export default function LiveOperationsView({
       setConfirmDeleteId(null);
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const handleForceClearNode = async (nodeId: string) => {
+    if (!onAdminClearNode) return;
+    setClearingNodeId(nodeId);
+    try {
+      await onAdminClearNode(nodeId);
+    } finally {
+      setClearingNodeId(null);
     }
   };
 
@@ -275,46 +288,77 @@ export default function LiveOperationsView({
           <div className="flex flex-wrap gap-2.5 pt-1">
             {nodeHealthSummary.evaluated.map(({ node, offline }) => {
               const rssi = typeof node.wifi_rssi === 'number' ? node.wifi_rssi : -60;
+              const liveAlert = nodeLiveAlertMap.get(node.id);
+              const needsRoadReset = Boolean(
+                liveAlert || node.road_state === 'ALERT' || node.road_state === 'CAUTION'
+              );
               return (
-                <button
+                <div
                   key={node.id}
-                  type="button"
-                  onClick={() => setSelectedNodeId(node.id)}
-                  className={`inline-flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-lg border text-xs transition-colors cursor-pointer ${
+                  className={`inline-flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-lg border text-xs transition-colors ${
                     offline
-                      ? 'border-amber-500/45 bg-slate-950/80 text-amber-200 hover:border-amber-400'
-                      : 'border-emerald-500/30 bg-slate-950/65 text-slate-200 hover:border-emerald-400/60'
+                      ? 'border-amber-500/45 bg-slate-950/80 text-amber-200'
+                      : 'border-emerald-500/30 bg-slate-950/65 text-slate-200'
                   }`}
                 >
-                  <span className="font-mono font-semibold text-slate-100">{node.id}</span>
-                  {isVirtualNode(node) && (
-                    <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-[10px] text-slate-300">
-                      Virtual
+                  <button
+                    type="button"
+                    onClick={() => setSelectedNodeId(node.id)}
+                    className="inline-flex flex-wrap items-center gap-2 text-left cursor-pointer"
+                  >
+                    <span className="font-mono font-semibold text-slate-100">{node.id}</span>
+                    {isVirtualNode(node) && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-[10px] text-slate-300">
+                        Virtual
+                      </span>
+                    )}
+                    {offline ? (
+                      <>
+                        <span className="font-mono text-[11px] font-semibold text-red-300">
+                          OFFLINE / CAUTION
+                        </span>
+                        <span className="text-amber-300/90 font-mono text-[11px] tabular-nums">
+                          Last heartbeat {formatVerifiedAgo(node.last_seen, nowMs)}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-mono text-[11px] font-semibold text-emerald-400">
+                          ONLINE
+                        </span>
+                        <span className="font-mono text-[11px] tabular-nums text-slate-300">
+                          Wi-Fi {rssi} dBm ({getSignalQualityLabel(rssi)})
+                        </span>
+                        <span className="text-slate-400 font-mono text-[11px] tabular-nums">
+                          · {formatVerifiedAgo(node.last_seen, nowMs)}
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  {node.override_enabled && (
+                    <span className="px-2 py-0.5 rounded border border-amber-400/50 bg-amber-500/15 font-mono text-[10px] font-semibold text-amber-300">
+                      MANUAL OVERRIDE ACTIVE
                     </span>
                   )}
-                  {offline ? (
-                    <>
-                      <span className="font-mono text-[11px] font-semibold text-red-300">
-                        OFFLINE / CAUTION
-                      </span>
-                      <span className="text-amber-300/90 font-mono text-[11px] tabular-nums">
-                        Last heartbeat {formatVerifiedAgo(node.last_seen, nowMs)}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="font-mono text-[11px] font-semibold text-emerald-400">
-                        ONLINE
-                      </span>
-                      <span className="font-mono text-[11px] tabular-nums text-slate-300">
-                        Wi-Fi {rssi} dBm ({getSignalQualityLabel(rssi)})
-                      </span>
-                      <span className="text-slate-400 font-mono text-[11px] tabular-nums">
-                        · {formatVerifiedAgo(node.last_seen, nowMs)}
-                      </span>
-                    </>
+                  {node.override_lcd_enabled && (
+                    <span className="px-2 py-0.5 rounded border border-sky-400/50 bg-sky-500/15 font-mono text-[10px] font-semibold text-sky-300">
+                      CUSTOM LCD MESSAGE
+                    </span>
                   )}
-                </button>
+
+                  {isAdmin && onAdminClearNode && needsRoadReset && (
+                    <button
+                      type="button"
+                      disabled={clearingNodeId === node.id}
+                      onClick={() => handleForceClearNode(node.id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-[11px] font-semibold text-white transition-colors cursor-pointer"
+                    >
+                      <CheckCircle2 className="h-3 w-3" />
+                      {clearingNodeId === node.id ? 'Resetting...' : 'Force Road Safe'}
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -535,17 +579,32 @@ export default function LiveOperationsView({
                           )}
                         </td>
                         <td className="py-3 px-4 text-xs font-medium whitespace-nowrap">
-                          {isAlerting ? (
-                            <span className="text-red-400">Wildlife Alert</span>
-                          ) : isCaution ? (
-                            <span className="font-mono tabular-nums text-amber-400">
-                              GO SLOW ({cautionRemSec}s)
-                            </span>
-                          ) : offline ? (
-                            <span className="font-mono text-amber-400">OFFLINE / CAUTION</span>
-                          ) : (
-                            <span className="text-emerald-400">Road Safe</span>
-                          )}
+                          <div className="flex flex-wrap items-center gap-2">
+                            {isAlerting || node.road_state === 'ALERT' ? (
+                              <span className="text-red-400">
+                                Wildlife Alert
+                                {node.active_species ? ` (${node.active_species})` : ''}
+                              </span>
+                            ) : isCaution || node.road_state === 'CAUTION' ? (
+                              <span className="font-mono tabular-nums text-amber-400">
+                                GO SLOW{isCaution ? ` (${cautionRemSec}s)` : ''}
+                              </span>
+                            ) : offline ? (
+                              <span className="font-mono text-amber-400">OFFLINE / CAUTION</span>
+                            ) : (
+                              <span className="text-emerald-400">Road Safe</span>
+                            )}
+                            {node.override_enabled && (
+                              <span className="font-mono text-[10px] text-amber-300 border border-amber-500/40 px-1.5 py-0.5 rounded">
+                                OVR
+                              </span>
+                            )}
+                            {node.override_lcd_enabled && (
+                              <span className="font-mono text-[10px] text-sky-300 border border-sky-500/40 px-1.5 py-0.5 rounded">
+                                LCD
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="py-3 px-5 text-right font-mono text-xs tabular-nums text-slate-400 whitespace-nowrap">
                           {formatVerifiedAgo(node.last_seen, nowMs)}

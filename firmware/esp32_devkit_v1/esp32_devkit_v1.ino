@@ -1,20 +1,25 @@
 /*
  * ============================================================================
  * WildGuard — Smart Wildlife Road Safety System
- * Firmware: DOIT ESP32 DEVKIT V1 (Roadside Controller) — Production Node v2.0
+ * Firmware: DOIT ESP32 DEVKIT V1 (Roadside Controller) — v3.0
  * ============================================================================
- * Features:
- *  - PIR-Only Motion Sensing on GPIO 13 (NO Ultrasonic HC-SR04 hardware/logic)
- *  - Manual Demo Trigger via built-in BOOT button on GPIO 0
- *  - 16x2 I2C LCD Display (0x27, SDA GPIO 21, SCL GPIO 22) with padded 16-char
- *    lines for every state + fail-safe Camera UART timeout warning
- *  - Non-blocking 4-State Roadside Lifecycle:
- *      SAFE -> SCANNING -> ACTIVE_ALERT (20s RECHECK loop) ->
- *      CAUTION_SLOW (60s countdown + CLEAR_NODE) -> SAFE
- *  - UART2 communication with AI-Thinker ESP32-CAM (RX2=GPIO 16, TX2=GPIO 17)
+ * Upgrades Preserved + Added in v3.0:
+ *  - PIR-Only Motion Sensing on GPIO 13 using INPUT_PULLDOWN (3000 ms debounce)
+ *    to prevent phantom triggers when unplugged (NO HC-SR04 Ultrasonic sensor).
+ *  - Single-attempt I2C LCD auto-detector (0x27 / 0x3F) in setup(): skips
+ *    subsequent I2C calls cleanly if no LCD is connected (zero NACK spam).
+ *  - Plain driver-friendly 16x2 LCD messages with non-blocking millis()
+ *    horizontal marquee scrolling ("   ***   " separator) for lines > 16 chars
+ *    and remote Custom LCD Message overrides from Web Dashboard.
+ *  - Bidirectional Cloud State Sync ("SYNC_STATE:<state>:<seq>:<species>"):
+ *    manually clearing an alert on Web/Mobile immediately turns off the
+ *    physical Red LED & Buzzer and returns the node to ROAD IS CLEAR.
+ *  - Remote Manual LED & Buzzer Override ("OVR_LED:<en>:<g>:<w>:<r>:<buz>"):
+ *    admin can test/force LEDs & buzzer remotely while PIR capture stays active.
+ *  - Forwards "LOG:..." messages from ESP32-CAM as "[CAM] ..." to Serial Monitor.
  *
  * Pin Map (DOIT ESP32 DEVKIT V1):
- *  - PIR Sensor OUT  -> GPIO 13
+ *  - PIR Sensor OUT  -> GPIO 13 (INPUT_PULLDOWN)
  *  - BOOT Demo Btn   -> GPIO 0  (built-in button, active LOW)
  *  - Green LED       -> GPIO 25 (with 220 Ohm resistor)
  *  - White LED       -> GPIO 33 (with 220 Ohm resistor)
@@ -24,9 +29,6 @@
  *  - I2C LCD SCL     -> GPIO 22
  *  - UART2 RX2       -> GPIO 16 (connect to ESP32-CAM U0T / GPIO 1)
  *  - UART2 TX2       -> GPIO 17 (connect to ESP32-CAM U0R / GPIO 3)
- *
- * Required Library:
- *  - LiquidCrystal_I2C (by Frank de Brabander)
  * ============================================================================
  */
 
@@ -45,14 +47,13 @@ static const uint8_t PIN_BUZZER     = 19;
 
 static const uint8_t PIN_I2C_SDA    = 21;
 static const uint8_t PIN_I2C_SCL    = 22;
-static const uint8_t LCD_I2C_ADDR   = 0x27;
 
 static const uint8_t PIN_CAM_RX2    = 16;
 static const uint8_t PIN_CAM_TX2    = 17;
 
 // ---------------------- Lifecycle Timing (ms) -------------------------------
-static const uint32_t PIR_DEBOUNCE_MS       = 2500;
-static const uint32_t CAM_UART_TIMEOUT_MS   = 15000;
+static const uint32_t PIR_DEBOUNCE_MS       = 3000;
+static const uint32_t CAM_UART_TIMEOUT_MS   = 25000;
 static const uint32_t RECHECK_INTERVAL_MS   = 20000;
 static const uint32_t CAUTION_DURATION_MS   = 60000;
 static const uint32_t OFFLINE_RETRY_MS      = 20000;
@@ -66,11 +67,40 @@ enum SystemState {
   STATE_CAM_OFFLINE
 };
 
-LiquidCrystal_I2C lcd(LCD_I2C_ADDR, 16, 2);
+static LiquidCrystal_I2C* lcd = nullptr;
+static bool lcdAvailable      = false;
 
 static SystemState currentState = STATE_SAFE;
 static bool waitingForRecheck   = false;
 static String activeSpecies     = "Wildlife";
+
+// Bidirectional sync & override state
+static int32_t lastSyncedSeq    = -1;
+static bool ovrLedEnabled       = false;
+static bool ovrGreen            = false;
+static bool ovrWhite            = false;
+static bool ovrRed              = false;
+static bool ovrBuzzer           = false;
+
+static bool autoGreen           = true;
+static bool autoWhite           = false;
+static bool autoRed             = false;
+static bool autoBuzzer          = false;
+
+static bool ovrLcdEnabled       = false;
+static String ovrLcdLine1       = "";
+static String ovrLcdLine2       = "";
+static uint32_t lcdScrollSpeedMs = 350;
+
+static String autoLcdLine1      = "ROAD IS CLEAR";
+static String autoLcdLine2      = "SAFE TO GO";
+static String prevDesiredL1     = "";
+static String prevDesiredL2     = "";
+static uint16_t scrollOffset1   = 0;
+static uint16_t scrollOffset2   = 0;
+static uint32_t lastLcdScrollMs = 0;
+static String lastRenderedLcd1  = "";
+static String lastRenderedLcd2  = "";
 
 static uint32_t stateEnteredMs      = 0;
 static uint32_t scanStartedMs       = 0;
@@ -82,11 +112,21 @@ static uint32_t lastBootPressMs     = 0;
 static int lastRenderedCautionSec   = -1;
 static bool blinkPhase              = false;
 
-static String camRxBuffer    = "";
-static String lastLcdLine1   = "";
-static String lastLcdLine2   = "";
+static String camRxBuffer           = "";
 
-// ---------------------- 16x2 I2C LCD Helpers --------------------------------
+// ---------------------- I2C LCD Auto-Detection ------------------------------
+uint8_t detectLcdAddress() {
+  const uint8_t candidates[2] = { 0x27, 0x3F };
+  for (uint8_t i = 0; i < 2; i++) {
+    Wire.beginTransmission(candidates[i]);
+    if (Wire.endTransmission() == 0) {
+      return candidates[i];
+    }
+  }
+  return 0;
+}
+
+// ---------------------- 16x2 Marquee LCD Helpers ----------------------------
 String pad16(const String& text) {
   String out = text;
   if (out.length() > 16) {
@@ -98,35 +138,101 @@ String pad16(const String& text) {
   return out;
 }
 
-void lcdShow(const String& line1, const String& line2) {
-  String l1 = pad16(line1);
-  String l2 = pad16(line2);
-  if (l1 == lastLcdLine1 && l2 == lastLcdLine2) {
-    return;
+String buildMarqueeWindow(const String& text, uint16_t offset) {
+  if (text.length() <= 16) {
+    return pad16(text);
   }
-  lastLcdLine1 = l1;
-  lastLcdLine2 = l2;
-  lcd.setCursor(0, 0);
-  lcd.print(l1);
-  lcd.setCursor(0, 1);
-  lcd.print(l2);
+  String track = text + "   ***   ";
+  size_t trackLen = track.length();
+  size_t start = offset % trackLen;
+  String win = "";
+  win.reserve(16);
+  for (size_t i = 0; i < 16; i++) {
+    win += track[(start + i) % trackLen];
+  }
+  return win;
+}
+
+void writeLcdIfChanged(const String& win1, const String& win2) {
+  if (!lcdAvailable || lcd == nullptr) return;
+  if (win1 == lastRenderedLcd1 && win2 == lastRenderedLcd2) return;
+  lastRenderedLcd1 = win1;
+  lastRenderedLcd2 = win2;
+  lcd->setCursor(0, 0);
+  lcd->print(win1);
+  lcd->setCursor(0, 1);
+  lcd->print(win2);
+}
+
+void lcdSetAutoText(const String& line1, const String& line2) {
+  autoLcdLine1 = line1;
+  autoLcdLine2 = line2;
+}
+
+void renderLcdMarqueeTick() {
+  if (!lcdAvailable || lcd == nullptr) return;
+
+  const String& desired1 = ovrLcdEnabled ? (ovrLcdLine1.length() > 0 ? ovrLcdLine1 : String(" ")) : autoLcdLine1;
+  const String& desired2 = ovrLcdEnabled ? (ovrLcdLine2.length() > 0 ? ovrLcdLine2 : String(" ")) : autoLcdLine2;
+
+  bool textChanged = false;
+  if (desired1 != prevDesiredL1) {
+    prevDesiredL1 = desired1;
+    scrollOffset1 = 0;
+    textChanged = true;
+  }
+  if (desired2 != prevDesiredL2) {
+    prevDesiredL2 = desired2;
+    scrollOffset2 = 0;
+    textChanged = true;
+  }
+
+  uint32_t now = millis();
+  bool needsScroll = (desired1.length() > 16) || (desired2.length() > 16);
+
+  if (!textChanged && needsScroll && (now - lastLcdScrollMs) >= lcdScrollSpeedMs) {
+    lastLcdScrollMs = now;
+    if (desired1.length() > 16) scrollOffset1++;
+    if (desired2.length() > 16) scrollOffset2++;
+    textChanged = true;
+  } else if (textChanged) {
+    lastLcdScrollMs = now;
+  }
+
+  if (textChanged) {
+    String win1 = buildMarqueeWindow(desired1, scrollOffset1);
+    String win2 = buildMarqueeWindow(desired2, scrollOffset2);
+    writeLcdIfChanged(win1, win2);
+  }
 }
 
 String formatSpeciesStopLine(const String& species) {
-  // Format "<Species> - STOP!" neatly within 16 LCD characters
   String candidate = species + " - STOP!";
   if (candidate.length() <= 16) {
     return candidate;
   }
-  String compact = species.substring(0, 9) + "-STOP!";
-  return pad16(compact);
+  return candidate; // Long species strings now marquee-scroll smoothly across 16 columns
+}
+
+// ---------------------- Hardware Output Layer (Respects OVR_LED) ------------
+void applyOutputs() {
+  bool g   = ovrLedEnabled ? ovrGreen  : autoGreen;
+  bool w   = ovrLedEnabled ? ovrWhite  : autoWhite;
+  bool r   = ovrLedEnabled ? ovrRed    : autoRed;
+  bool buz = ovrLedEnabled ? ovrBuzzer : autoBuzzer;
+
+  digitalWrite(PIN_LED_GREEN, g ? HIGH : LOW);
+  digitalWrite(PIN_LED_WHITE, w ? HIGH : LOW);
+  digitalWrite(PIN_LED_RED,   r ? HIGH : LOW);
+  digitalWrite(PIN_BUZZER,    buz ? HIGH : LOW);
 }
 
 void setOutputs(bool greenOn, bool whiteOn, bool redOn, bool buzzerOn) {
-  digitalWrite(PIN_LED_GREEN, greenOn ? HIGH : LOW);
-  digitalWrite(PIN_LED_WHITE, whiteOn ? HIGH : LOW);
-  digitalWrite(PIN_LED_RED, redOn ? HIGH : LOW);
-  digitalWrite(PIN_BUZZER, buzzerOn ? HIGH : LOW);
+  autoGreen  = greenOn;
+  autoWhite  = whiteOn;
+  autoRed    = redOn;
+  autoBuzzer = buzzerOn;
+  applyOutputs();
 }
 
 // ---------------------- State Transitions -----------------------------------
@@ -135,9 +241,8 @@ void enterSafeState() {
   waitingForRecheck = false;
   stateEnteredMs = millis();
   setOutputs(true, false, false, false);
-  // Line 1: "WILDGUARD NODE01" (16 chars), Line 2: "STATUS: ROAD SAFE" fitted to 16 columns
-  lcdShow("WILDGUARD NODE01", "STATUS:ROAD SAFE");
-  Serial.println("[STATE] SAFE — Road clear");
+  lcdSetAutoText("ROAD IS CLEAR", "SAFE TO GO");
+  Serial.println("[DEVKIT] STATE -> SAFE (ROAD IS CLEAR / SAFE TO GO)");
 }
 
 void enterScanningState(bool isRecheck) {
@@ -147,20 +252,19 @@ void enterScanningState(bool isRecheck) {
   stateEnteredMs = scanStartedMs;
   camRxBuffer = "";
 
-  // Drain stale bytes from UART2 before issuing command
   while (Serial2.available() > 0) {
     Serial2.read();
   }
 
   setOutputs(false, true, isRecheck, false);
-  lcdShow("MOTION DETECTED!", "AI SCANNING...");
+  lcdSetAutoText("MOTION DETECTED", "CHECKING ROAD...");
 
   if (isRecheck) {
     Serial2.println("RECHECK");
-    Serial.println("[UART2 -> CAM] RECHECK");
+    Serial.println("[DEVKIT -> CAM] RECHECK");
   } else {
     Serial2.println("CAPTURE");
-    Serial.println("[UART2 -> CAM] CAPTURE");
+    Serial.println("[DEVKIT -> CAM] CAPTURE");
   }
 }
 
@@ -171,8 +275,8 @@ void enterActiveAlertState(const String& species) {
   lastRecheckMs = stateEnteredMs;
   blinkPhase = true;
   setOutputs(false, false, true, true);
-  lcdShow("! WILDLIFE ALERT", formatSpeciesStopLine(activeSpecies));
-  Serial.println("[STATE] ACTIVE_ALERT — Species: " + activeSpecies);
+  lcdSetAutoText("ANIMAL AHEAD!", formatSpeciesStopLine(activeSpecies));
+  Serial.println("[DEVKIT] STATE -> ACTIVE_ALERT (" + activeSpecies + ")");
 }
 
 void enterCautionSlowState() {
@@ -181,8 +285,8 @@ void enterCautionSlowState() {
   stateEnteredMs = cautionStartedMs;
   lastRenderedCautionSec = -1;
   setOutputs(false, true, false, false);
-  lcdShow("CAUTION: GO SLOW", "CLEAR IN 60s");
-  Serial.println("[STATE] CAUTION_SLOW — 60s driver caution buffer");
+  lcdSetAutoText("ANIMAL WAS SEEN", "GO SLOW (60s)");
+  Serial.println("[DEVKIT] STATE -> CAUTION_SLOW (GO SLOW 60s)");
 }
 
 void enterCamOfflineState() {
@@ -191,29 +295,131 @@ void enterCamOfflineState() {
   stateEnteredMs = millis();
   blinkPhase = true;
   setOutputs(false, true, true, false);
-  lcdShow("NODE CAM OFFLINE", "DRIVE WITH CARE");
-  Serial.println("[STATE] CAM_OFFLINE — ESP32-CAM UART timeout (>15s)");
+  lcdSetAutoText("CAMERA OFFLINE", "DRIVE WITH CARE");
+  Serial.println("[DEVKIT] STATE -> CAM_OFFLINE (>25s UART timeout)");
 }
 
 // ---------------------- Trigger Check (PIR GPIO 13 + BOOT GPIO 0) -----------
 bool isMotionOrDemoTriggered() {
   uint32_t now = millis();
 
-  // Manual demo trigger via onboard BOOT button (active LOW)
   if (digitalRead(PIN_BOOT_BTN) == LOW && (now - lastBootPressMs) >= 1200) {
     lastBootPressMs = now;
-    Serial.println("[TRIGGER] Manual BOOT button pressed");
+    Serial.println("[DEVKIT] Trigger: Manual BOOT button");
     return true;
   }
 
-  // PIR-only motion sensing on GPIO 13
   if (digitalRead(PIN_PIR_SENSOR) == HIGH && (now - lastPirTriggerMs) >= PIR_DEBOUNCE_MS) {
     lastPirTriggerMs = now;
-    Serial.println("[TRIGGER] PIR motion detected on GPIO 13");
+    Serial.println("[DEVKIT] Trigger: PIR motion on GPIO 13");
     return true;
   }
 
   return false;
+}
+
+// ---------------------- Bidirectional Sync Handlers -------------------------
+void handleSyncStateDirective(const String& payload) {
+  // Format: "<road_state>:<seq>:<species>"
+  int c1 = payload.indexOf(':');
+  int c2 = (c1 >= 0) ? payload.indexOf(':', c1 + 1) : -1;
+  if (c1 < 0 || c2 < 0) return;
+
+  String roadState = payload.substring(0, c1);
+  roadState.trim();
+  roadState.toUpperCase();
+
+  int32_t seq = payload.substring(c1 + 1, c2).toInt();
+  String species = payload.substring(c2 + 1);
+  species.trim();
+  if (species == "NONE" || species.length() == 0) {
+    species = "Wildlife";
+  }
+
+  if (lastSyncedSeq < 0) {
+    lastSyncedSeq = seq;
+    // On first sync: if DB already has an open alert/caution and DevKit just booted, mirror it;
+    // if DB is SAFE and DevKit is SAFE, stay SAFE.
+    if (roadState == "ALERT" && currentState == STATE_SAFE) {
+      enterActiveAlertState(species);
+    } else if (roadState == "CAUTION" && currentState == STATE_SAFE) {
+      enterCautionSlowState();
+    }
+    return;
+  }
+
+  if (seq == lastSyncedSeq) {
+    return;
+  }
+  lastSyncedSeq = seq;
+
+  if (roadState == "SAFE") {
+    if (currentState != STATE_SAFE) {
+      Serial.println("[DEVKIT] Cloud SYNC_STATE -> SAFE (Alert cleared remotely, resetting LED & Buzzer)");
+      enterSafeState();
+    }
+  } else if (roadState == "CAUTION") {
+    if (currentState != STATE_CAUTION_SLOW) {
+      Serial.println("[DEVKIT] Cloud SYNC_STATE -> CAUTION");
+      enterCautionSlowState();
+    }
+  } else if (roadState == "ALERT") {
+    if (currentState != STATE_ACTIVE_ALERT && currentState != STATE_SCANNING) {
+      Serial.println("[DEVKIT] Cloud SYNC_STATE -> ALERT (" + species + ")");
+      enterActiveAlertState(species);
+    }
+  }
+}
+
+void handleOvrLedDirective(const String& payload) {
+  // Format: "<en>:<g>:<w>:<r>:<buz>"
+  int vals[5] = { 0, 0, 0, 0, 0 };
+  int start = 0;
+  for (int i = 0; i < 5; i++) {
+    int colon = payload.indexOf(':', start);
+    String token = (colon >= 0) ? payload.substring(start, colon) : payload.substring(start);
+    vals[i] = token.toInt();
+    if (colon < 0) break;
+    start = colon + 1;
+  }
+
+  ovrLedEnabled = (vals[0] == 1);
+  ovrGreen      = (vals[1] == 1);
+  ovrWhite      = (vals[2] == 1);
+  ovrRed        = (vals[3] == 1);
+  ovrBuzzer     = (vals[4] == 1);
+
+  applyOutputs();
+  Serial.println(
+    ovrLedEnabled
+      ? "[DEVKIT] OVR_LED ACTIVE (G=" + String(ovrGreen) + " W=" + String(ovrWhite) +
+        " R=" + String(ovrRed) + " BUZ=" + String(ovrBuzzer) + ")"
+      : "[DEVKIT] OVR_LED OFF -> Automatic LEDs restored"
+  );
+}
+
+void handleOvrLcdDirective(const String& payload) {
+  // Format: "<en>:<speed_ms>|<line1>|<line2>"
+  int p1 = payload.indexOf('|');
+  int p2 = (p1 >= 0) ? payload.indexOf('|', p1 + 1) : -1;
+  if (p1 < 0 || p2 < 0) return;
+
+  String header = payload.substring(0, p1);
+  int c = header.indexOf(':');
+  if (c < 0) return;
+
+  ovrLcdEnabled = (header.substring(0, c).toInt() == 1);
+  int parsedSpeed = header.substring(c + 1).toInt();
+  lcdScrollSpeedMs = (uint32_t)constrain(parsedSpeed, 150, 1000);
+
+  ovrLcdLine1 = payload.substring(p1 + 1, p2);
+  ovrLcdLine2 = payload.substring(p2 + 1);
+
+  Serial.println(
+    ovrLcdEnabled
+      ? "[DEVKIT] OVR_LCD ACTIVE (" + String(lcdScrollSpeedMs) + "ms): \"" + ovrLcdLine1 + "\" / \"" + ovrLcdLine2 + "\""
+      : "[DEVKIT] OVR_LCD OFF -> Automatic LCD status restored"
+  );
 }
 
 // ---------------------- Process Camera UART2 Replies ------------------------
@@ -222,7 +428,28 @@ void handleCameraReply(const String& rawLine) {
   line.trim();
   if (line.length() == 0) return;
 
-  Serial.println("[CAM -> UART2] " + line);
+  // Forward ESP32-CAM diagnostic logs directly to DevKit USB Serial Monitor
+  if (line.startsWith("LOG:")) {
+    Serial.println("[CAM] " + line.substring(4));
+    return;
+  }
+
+  if (line.startsWith("SYNC_STATE:")) {
+    handleSyncStateDirective(line.substring(11));
+    return;
+  }
+
+  if (line.startsWith("OVR_LED:")) {
+    handleOvrLedDirective(line.substring(8));
+    return;
+  }
+
+  if (line.startsWith("OVR_LCD:")) {
+    handleOvrLcdDirective(line.substring(8));
+    return;
+  }
+
+  Serial.println("[CAM -> DEVKIT] " + line);
 
   if (line.startsWith("ALERT:")) {
     String species = line.substring(6);
@@ -234,7 +461,6 @@ void handleCameraReply(const String& rawLine) {
   if (line == "CLEAR") {
     if (currentState == STATE_SCANNING) {
       if (waitingForRecheck) {
-        // Animal was present during ACTIVE_ALERT and has now left the frame -> 60s GO SLOW
         enterCautionSlowState();
       } else {
         enterSafeState();
@@ -242,6 +468,18 @@ void handleCameraReply(const String& rawLine) {
     } else if (currentState == STATE_CAM_OFFLINE) {
       enterSafeState();
     }
+    return;
+  }
+
+  if (line == "PONG") {
+    if (currentState == STATE_CAM_OFFLINE) {
+      enterSafeState();
+    }
+    return;
+  }
+
+  if (line == "OFFLINE") {
+    Serial.println("[DEVKIT] ESP32-CAM reported cloud OFFLINE during PING.");
   }
 }
 
@@ -252,7 +490,7 @@ void pollCameraUart() {
       String reply = camRxBuffer;
       camRxBuffer = "";
       handleCameraReply(reply);
-    } else if (c != '\r' && camRxBuffer.length() < 96) {
+    } else if (c != '\r' && camRxBuffer.length() < 280) {
       camRxBuffer += c;
     }
   }
@@ -261,8 +499,10 @@ void pollCameraUart() {
 void setup() {
   Serial.begin(115200);
   Serial2.begin(115200, SERIAL_8N1, PIN_CAM_RX2, PIN_CAM_TX2);
+  camRxBuffer.reserve(284);
 
-  pinMode(PIN_PIR_SENSOR, INPUT);
+  // Use INPUT_PULLDOWN on PIR GPIO 13 so unplugged wire never phantom-triggers
+  pinMode(PIN_PIR_SENSOR, INPUT_PULLDOWN);
   pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
 
   pinMode(PIN_LED_GREEN, OUTPUT);
@@ -271,16 +511,29 @@ void setup() {
   pinMode(PIN_BUZZER, OUTPUT);
 
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-  lcd.init();
-  lcd.backlight();
-  lcd.clear();
+  uint8_t lcdAddr = detectLcdAddress();
+  if (lcdAddr != 0) {
+    lcdAvailable = true;
+    lcd = new LiquidCrystal_I2C(lcdAddr, 16, 2);
+    lcd->init();
+    lcd->backlight();
+    lcd->clear();
+    Serial.println("[DEVKIT] 16x2 I2C LCD detected at 0x" + String(lcdAddr, HEX));
+  } else {
+    lcdAvailable = false;
+    Serial.println("[DEVKIT] No I2C LCD detected (checked 0x27/0x3F) — skipping LCD calls cleanly.");
+  }
 
   enterSafeState();
-  Serial.println("WildGuard ESP32 DevKit V1 Controller Ready (PIR-Only + I2C LCD).");
+  renderLcdMarqueeTick();
+
+  Serial.println("WildGuard ESP32 DevKit V1 Controller v3.0 Ready (PIR-Only + Bidirectional Sync + Marquee LCD).");
+  Serial2.println("PING");
 }
 
 void loop() {
   pollCameraUart();
+  renderLcdMarqueeTick();
 
   uint32_t now = millis();
 
@@ -293,14 +546,12 @@ void loop() {
     }
 
     case STATE_SCANNING: {
-      // Blink White LED while waiting for Gemini Vision response
       if (now - lastBlinkMs >= 250) {
         lastBlinkMs = now;
         blinkPhase = !blinkPhase;
         setOutputs(false, blinkPhase, waitingForRecheck, false);
       }
 
-      // Fail-safe UART timeout: never revert silently to SAFE if camera stopped replying
       if (now - scanStartedMs >= CAM_UART_TIMEOUT_MS) {
         enterCamOfflineState();
       }
@@ -308,14 +559,12 @@ void loop() {
     }
 
     case STATE_ACTIVE_ALERT: {
-      // Flash Red LED + pulse buzzer every 400 ms to warn drivers
       if (now - lastBlinkMs >= 400) {
         lastBlinkMs = now;
         blinkPhase = !blinkPhase;
         setOutputs(false, false, blinkPhase, blinkPhase);
       }
 
-      // Every 20 seconds, ask ESP32-CAM to RECHECK whether wildlife is still on road
       if (now - lastRecheckMs >= RECHECK_INTERVAL_MS) {
         lastRecheckMs = now;
         enterScanningState(true);
@@ -327,28 +576,25 @@ void loop() {
       uint32_t elapsed = now - cautionStartedMs;
       if (elapsed >= CAUTION_DURATION_MS) {
         Serial2.println("CLEAR_NODE");
-        Serial.println("[UART2 -> CAM] CLEAR_NODE");
+        Serial.println("[DEVKIT -> CAM] CLEAR_NODE");
         enterSafeState();
         break;
       }
 
-      // Update LCD countdown once per second ("CLEAR IN 59s" ... "CLEAR IN 01s")
       int remSec = (int)((CAUTION_DURATION_MS - elapsed + 999) / 1000);
       if (remSec != lastRenderedCautionSec) {
         lastRenderedCautionSec = remSec;
-        char line2Buf[17];
-        snprintf(line2Buf, sizeof(line2Buf), "CLEAR IN %02ds", remSec);
-        lcdShow("CAUTION: GO SLOW", String(line2Buf));
+        char line2Buf[24];
+        snprintf(line2Buf, sizeof(line2Buf), "GO SLOW (%02ds)", remSec);
+        lcdSetAutoText("ANIMAL WAS SEEN", String(line2Buf));
       }
 
-      // Slow caution pulse on White LED (buzzer silent)
       if (now - lastBlinkMs >= 650) {
         lastBlinkMs = now;
         blinkPhase = !blinkPhase;
         setOutputs(false, blinkPhase, false, false);
       }
 
-      // If new PIR motion occurs during cooldown, verify road immediately
       if (isMotionOrDemoTriggered()) {
         enterScanningState(true);
       }
@@ -356,14 +602,12 @@ void loop() {
     }
 
     case STATE_CAM_OFFLINE: {
-      // Fail-safe alternating White + Red caution flash (never shows Green SAFE)
       if (now - lastBlinkMs >= 500) {
         lastBlinkMs = now;
         blinkPhase = !blinkPhase;
         setOutputs(false, blinkPhase, !blinkPhase, false);
       }
 
-      // Allow manual re-check or periodic retry
       if (isMotionOrDemoTriggered()) {
         enterScanningState(false);
       } else if (now - stateEnteredMs >= OFFLINE_RETRY_MS) {

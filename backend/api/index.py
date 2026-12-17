@@ -18,6 +18,7 @@ Endpoints:
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -29,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
-from fastapi import Body, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 # ---------------------------------------------------------------------------
@@ -51,6 +52,25 @@ SUPABASE_SERVICE_ROLE_KEY: str = _clean_env("SUPABASE_SERVICE_ROLE_KEY")
 STORAGE_BUCKET: str = _clean_env("SUPABASE_STORAGE_BUCKET", "wildlife-images")
 ALLOWED_ORIGINS_RAW: str = _clean_env("ALLOWED_ORIGINS", "*")
 NODE_API_KEY: str = _clean_env("NODE_API_KEY", "wg-node-secret-2026")
+ADMIN_PASSWORD: str = _clean_env("ADMIN_PASSWORD") or _clean_env("DASHBOARD_PASSCODE")
+ENV_SESSION_SECRET: str = _clean_env("SESSION_SECRET")
+
+if ENV_SESSION_SECRET:
+    _SESSION_SIGNING_KEY: bytes = ENV_SESSION_SECRET.encode("utf-8")
+elif ADMIN_PASSWORD:
+    _SESSION_SIGNING_KEY = hmac.new(
+        b"wildguard-session-signing-v2",
+        ADMIN_PASSWORD.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+elif SUPABASE_SERVICE_ROLE_KEY:
+    _SESSION_SIGNING_KEY = hmac.new(
+        b"wildguard-session-signing-v2",
+        SUPABASE_SERVICE_ROLE_KEY.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+else:
+    _SESSION_SIGNING_KEY = os.urandom(32)
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_STREAM_FRAME_BYTES = 2 * 1024 * 1024  # 2 MB
@@ -59,6 +79,26 @@ NODE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 CAUTION_DURATION_SECONDS = 60
 NODE_OFFLINE_THRESHOLD_SECONDS = 130  # 2 missed 60s heartbeats + 10s grace buffer
 DEFAULT_CONFIDENCE_THRESHOLD = 0.75
+
+NODE_SELECT_FULL = (
+    "id,name,latitude,longitude,battery_voltage,status,last_seen,wifi_rssi,"
+    "flash_enabled,live_stream_enabled,latest_frame_at,road_state,active_species,"
+    "state_command_seq,override_enabled,override_green,override_white,override_red,"
+    "override_buzzer,override_lcd_enabled,override_lcd_line1,override_lcd_line2,"
+    "lcd_scroll_speed_ms,stream_profile"
+)
+NODE_SELECT_SEC9 = (
+    "id,name,latitude,longitude,battery_voltage,status,last_seen,wifi_rssi,"
+    "flash_enabled,live_stream_enabled,latest_frame_at"
+)
+NODE_SYNC_SELECT_FULL = (
+    "flash_enabled,live_stream_enabled,stream_profile,road_state,active_species,"
+    "state_command_seq,override_enabled,override_green,override_white,override_red,"
+    "override_buzzer,override_lcd_enabled,override_lcd_line1,override_lcd_line2,"
+    "lcd_scroll_speed_ms"
+)
+
+_node_sync_cache: Dict[str, Dict[str, Any]] = {}
 
 ANIMAL_DETECTION_SYSTEM_INSTRUCTION = (
     "Detect all wild or domestic animals in this roadside image. "
@@ -91,7 +131,7 @@ GEMINI_RESPONSE_SCHEMA: Dict[str, Any] = {
 
 app = FastAPI(
     title="WildGuard Wildlife Detection API",
-    version="3.0.0",
+    version="3.1.0",
     docs_url="/api/docs",
     openapi_url="/api/openapi.json",
 )
@@ -126,6 +166,173 @@ def _require_node_key(x_node_key: Optional[str]) -> None:
             status_code=401,
             detail="Unauthorized: missing or invalid X-Node-Key header.",
         )
+
+
+def _verify_bearer_token(authorization: Optional[str]) -> Dict[str, Any]:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    token = authorization[7:].strip()
+    parts = token.split(".")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise HTTPException(status_code=401, detail="Invalid session token.")
+    payload_b64, sig_b64 = parts
+    expected_digest = hmac.new(
+        _SESSION_SIGNING_KEY,
+        payload_b64.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    expected_b64 = base64.urlsafe_b64encode(expected_digest).rstrip(b"=").decode("ascii")
+    if not hmac.compare_digest(sig_b64, expected_b64):
+        raise HTTPException(status_code=401, detail="Invalid or expired session token.")
+    try:
+        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        exp = decoded.get("exp")
+        if not isinstance(exp, (int, float)) or exp <= time.time() * 1000:
+            raise HTTPException(status_code=401, detail="Session expired.")
+        return decoded
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Malformed session token.") from exc
+
+
+def _require_admin_auth(authorization: Optional[str]) -> Dict[str, Any]:
+    user = _verify_bearer_token(authorization)
+    if user.get("role") != "ADMIN":
+        raise HTTPException(status_code=403, detail="Ranger / Admin access required for this action.")
+    return user
+
+
+def _normalize_stream_profile(raw: Any) -> str:
+    val = str(raw or "").strip().upper()
+    return val if val in ("FAST", "BALANCED", "SHARP") else "BALANCED"
+
+
+def _normalize_road_state(raw: Any) -> str:
+    val = str(raw or "").strip().upper()
+    return val if val in ("SAFE", "ALERT", "CAUTION") else "SAFE"
+
+
+def _normalize_lcd_line(raw: Any) -> str:
+    cleaned = re.sub(r"[\r\n\t]+", " ", str(raw or ""))
+    return cleaned[:100]
+
+
+def _normalize_scroll_speed(raw: Any) -> int:
+    try:
+        val = int(round(float(raw)))
+        return max(150, min(1000, val))
+    except (TypeError, ValueError):
+        return 350
+
+
+def _default_sync_state() -> Dict[str, Any]:
+    return {
+        "flash_enabled": False,
+        "live_stream_enabled": False,
+        "stream_profile": "BALANCED",
+        "road_state": "SAFE",
+        "active_species": None,
+        "state_command_seq": 0,
+        "override_enabled": False,
+        "override_green": False,
+        "override_white": False,
+        "override_red": False,
+        "override_buzzer": False,
+        "override_lcd_enabled": False,
+        "override_lcd_line1": "",
+        "override_lcd_line2": "",
+        "lcd_scroll_speed_ms": 350,
+    }
+
+
+def _merge_sync_state(node_id: str, row: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    base = dict(_node_sync_cache.get(node_id) or _default_sync_state())
+    if row:
+        if isinstance(row.get("flash_enabled"), bool):
+            base["flash_enabled"] = row["flash_enabled"]
+        if isinstance(row.get("live_stream_enabled"), bool):
+            base["live_stream_enabled"] = row["live_stream_enabled"]
+        if "stream_profile" in row and row["stream_profile"] is not None:
+            base["stream_profile"] = _normalize_stream_profile(row["stream_profile"])
+        if "road_state" in row and row["road_state"] is not None:
+            base["road_state"] = _normalize_road_state(row["road_state"])
+        if "active_species" in row:
+            base["active_species"] = str(row["active_species"]) if row["active_species"] else None
+        if "state_command_seq" in row and row["state_command_seq"] is not None:
+            try:
+                base["state_command_seq"] = max(0, int(row["state_command_seq"]))
+            except (TypeError, ValueError):
+                pass
+        for bool_key in (
+            "override_enabled",
+            "override_green",
+            "override_white",
+            "override_red",
+            "override_buzzer",
+            "override_lcd_enabled",
+        ):
+            if isinstance(row.get(bool_key), bool):
+                base[bool_key] = row[bool_key]
+        if "override_lcd_line1" in row and row["override_lcd_line1"] is not None:
+            base["override_lcd_line1"] = _normalize_lcd_line(row["override_lcd_line1"])
+        if "override_lcd_line2" in row and row["override_lcd_line2"] is not None:
+            base["override_lcd_line2"] = _normalize_lcd_line(row["override_lcd_line2"])
+        if "lcd_scroll_speed_ms" in row and row["lcd_scroll_speed_ms"] is not None:
+            base["lcd_scroll_speed_ms"] = _normalize_scroll_speed(row["lcd_scroll_speed_ms"])
+
+    _node_sync_cache[node_id] = base
+    return base
+
+
+def _to_sync_payload(state: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "flash_enabled": bool(state["flash_enabled"]),
+        "live_stream": bool(state["live_stream_enabled"]),
+        "stream_profile": state["stream_profile"],
+        "road_state": state["road_state"],
+        "active_species": state["active_species"],
+        "state_command_seq": int(state["state_command_seq"]),
+        "override_enabled": bool(state["override_enabled"]),
+        "override_green": bool(state["override_green"]),
+        "override_white": bool(state["override_white"]),
+        "override_red": bool(state["override_red"]),
+        "override_buzzer": bool(state["override_buzzer"]),
+        "override_lcd_enabled": bool(state["override_lcd_enabled"]),
+        "override_lcd_line1": str(state["override_lcd_line1"]),
+        "override_lcd_line2": str(state["override_lcd_line2"]),
+        "lcd_scroll_speed_ms": int(state["lcd_scroll_speed_ms"]),
+    }
+
+
+def _is_missing_node_col(resp: httpx.Response) -> bool:
+    txt = resp.text.lower()
+    return resp.status_code in (400, 404) and any(
+        col in txt
+        for col in (
+            "wifi_rssi",
+            "flash_enabled",
+            "live_stream_enabled",
+            "latest_frame_base64",
+            "latest_frame_at",
+            "road_state",
+            "active_species",
+            "state_command_seq",
+            "override_enabled",
+            "override_green",
+            "override_white",
+            "override_red",
+            "override_buzzer",
+            "override_lcd_enabled",
+            "override_lcd_line1",
+            "override_lcd_line2",
+            "lcd_scroll_speed_ms",
+            "stream_profile",
+            "pgrst204",
+        )
+    )
 
 
 def _supabase_headers(content_type: str = "application/json") -> Dict[str, str]:
@@ -448,19 +655,73 @@ async def _upload_to_supabase_storage(
     return f"{SUPABASE_URL}/storage/v1/object/public/{STORAGE_BUCKET}/{filename}"
 
 
-async def _fetch_node_flags(client: httpx.AsyncClient, node_id: str) -> Tuple[bool, bool]:
+async def _fetch_node_sync_state(client: httpx.AsyncClient, node_id: str) -> Dict[str, Any]:
+    if not _supabase_configured():
+        return _merge_sync_state(node_id, None)
     resp = await client.get(
-        f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}&select=flash_enabled,live_stream_enabled&limit=1",
+        f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}&select={NODE_SYNC_SELECT_FULL}&limit=1",
         headers=_supabase_headers(),
     )
+    if _is_missing_node_col(resp):
+        resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}&select=flash_enabled,live_stream_enabled&limit=1",
+            headers=_supabase_headers(),
+        )
     if resp.status_code == 200:
-        rows = resp.json()
+        rows = resp.json() if resp.text else []
         if isinstance(rows, list) and rows:
-            return (
-                bool(rows[0].get("flash_enabled", False)),
-                bool(rows[0].get("live_stream_enabled", False)),
+            return _merge_sync_state(node_id, rows[0])
+    return _merge_sync_state(node_id, None)
+
+
+async def _sync_node_road_state(
+    client: httpx.AsyncClient,
+    node_id: str,
+    road_state: str,
+    active_species: Optional[str],
+) -> Dict[str, Any]:
+    current = await _fetch_node_sync_state(client, node_id)
+    next_state = dict(current)
+    next_state["road_state"] = _normalize_road_state(road_state)
+    next_state["active_species"] = None if next_state["road_state"] == "SAFE" else active_species
+    next_state["state_command_seq"] = int(current["state_command_seq"]) + 1
+    _node_sync_cache[node_id] = next_state
+
+    if _supabase_configured():
+        await client.patch(
+            f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}",
+            headers={**_supabase_headers(), "Prefer": "return=minimal"},
+            json={
+                "road_state": next_state["road_state"],
+                "active_species": next_state["active_species"],
+                "state_command_seq": next_state["state_command_seq"],
+            },
+        )
+    return _to_sync_payload(next_state)
+
+
+async def _reevaluate_node_road_state(
+    client: httpx.AsyncClient, node_id: str
+) -> Dict[str, Any]:
+    if not node_id:
+        return _to_sync_payload(_default_sync_state())
+    resp = await client.get(
+        f"{SUPABASE_URL}/rest/v1/alerts?node_id=eq.{node_id}&status=in.(ACTIVE,CAUTION)&select=status,species&order=created_at.desc&limit=10",
+        headers=_supabase_headers(),
+    )
+    rows = resp.json() if resp.status_code == 200 and resp.text else []
+    if isinstance(rows, list):
+        top_active = next((r for r in rows if r.get("status") == "ACTIVE"), None)
+        if top_active:
+            return await _sync_node_road_state(
+                client, node_id, "ALERT", str(top_active.get("species") or "Wildlife")
             )
-    return False, False
+        top_caution = next((r for r in rows if r.get("status") == "CAUTION"), None)
+        if top_caution:
+            return await _sync_node_road_state(
+                client, node_id, "CAUTION", str(top_caution.get("species") or "Wildlife")
+            )
+    return await _sync_node_road_state(client, node_id, "SAFE", None)
 
 
 async def _upsert_node_heartbeat(
@@ -471,7 +732,7 @@ async def _upsert_node_heartbeat(
     battery_voltage: float,
     now_iso: str,
     wifi_rssi: Optional[int] = None,
-) -> Tuple[bool, bool]:
+) -> Dict[str, Any]:
     patch_body: Dict[str, Any] = {
         "battery_voltage": round(battery_voltage, 2),
         "last_seen": now_iso,
@@ -495,8 +756,7 @@ async def _upsert_node_heartbeat(
 
     rows = node_patch.json() if node_patch.status_code == 200 and node_patch.text else []
     if isinstance(rows, list) and rows:
-        row = rows[0]
-        return bool(row.get("flash_enabled", False)), bool(row.get("live_stream_enabled", False))
+        return _merge_sync_state(node_id, rows[0])
 
     await client.post(
         f"{SUPABASE_URL}/rest/v1/nodes",
@@ -511,7 +771,7 @@ async def _upsert_node_heartbeat(
             "last_seen": now_iso,
         },
     )
-    return False, False
+    return _merge_sync_state(node_id, None)
 
 
 def _is_missing_lifecycle_col(resp: httpx.Response) -> bool:
@@ -572,6 +832,7 @@ async def _upsert_active_alert(
                     status_code=502,
                     detail=f"Supabase alert update failed ({patch_resp.status_code}): {patch_resp.text[:200]}",
                 )
+            await _sync_node_road_state(client, node_id, "ALERT", species)
             return existing_id, True
 
         insert_payload = {
@@ -613,6 +874,7 @@ async def _upsert_active_alert(
             )
         inserted = alert_resp.json() if alert_resp.text else []
         alert_id = str(inserted[0]["id"]) if isinstance(inserted, list) and inserted else ""
+        await _sync_node_road_state(client, node_id, "ALERT", species)
         return alert_id, False
 
 
@@ -629,7 +891,7 @@ async def _transition_active_to_caution(node_id: str) -> Tuple[Optional[str], Op
         )
 
         active_resp = await client.get(
-            f"{SUPABASE_URL}/rest/v1/alerts?node_id=eq.{node_id}&status=eq.ACTIVE&select=id&order=created_at.desc",
+            f"{SUPABASE_URL}/rest/v1/alerts?node_id=eq.{node_id}&status=eq.ACTIVE&select=id,species&order=created_at.desc",
             headers=_supabase_headers(),
         )
         active_rows = active_resp.json() if active_resp.status_code == 200 else []
@@ -657,6 +919,8 @@ async def _transition_active_to_caution(node_id: str) -> Tuple[Optional[str], Op
                 detail=f"Failed to transition alert to CAUTION ({patch_resp.status_code}): {patch_resp.text[:200]}",
             )
 
+        species_label = str(active_rows[0].get("species") or "Wildlife")
+        await _sync_node_road_state(client, node_id, "CAUTION", species_label)
         return str(active_rows[0]["id"]), caution_until_iso
 
 
@@ -688,9 +952,14 @@ async def list_nodes() -> Dict[str, Any]:
     now = datetime.now(timezone.utc)
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.get(
-            f"{SUPABASE_URL}/rest/v1/nodes?select=id,name,latitude,longitude,battery_voltage,status,last_seen,wifi_rssi,flash_enabled,live_stream_enabled,latest_frame_at&order=id.asc",
+            f"{SUPABASE_URL}/rest/v1/nodes?select={NODE_SELECT_FULL}&order=id.asc",
             headers=_supabase_headers(),
         )
+        if _is_missing_node_col(resp):
+            resp = await client.get(
+                f"{SUPABASE_URL}/rest/v1/nodes?select={NODE_SELECT_SEC9}&order=id.asc",
+                headers=_supabase_headers(),
+            )
         if resp.status_code != 200:
             resp = await client.get(
                 f"{SUPABASE_URL}/rest/v1/nodes?select=*&order=id.asc",
@@ -708,6 +977,8 @@ async def list_nodes() -> Dict[str, Any]:
             item = dict(row)
             item.pop("latest_frame_base64", None)
             row_id = str(item.get("id") or "")
+            sync_state = _merge_sync_state(row_id, item)
+            item.update(sync_state)
             if row_id in virtual_node_ids:
                 sim_age_sec = (now_epoch % 45) + 5
                 item["status"] = "ONLINE"
@@ -748,12 +1019,17 @@ async def node_heartbeat(
     except (TypeError, ValueError):
         wifi_rssi = -60
 
-    if not _supabase_configured():
-        return {"ok": True, "flash_enabled": False, "live_stream": False}
-
     now_iso = datetime.now(timezone.utc).isoformat()
+    if not _supabase_configured():
+        return {
+            **_to_sync_payload(_merge_sync_state(node_id, None)),
+            "node_id": node_id,
+            "wifi_rssi": wifi_rssi,
+            "last_seen": now_iso,
+        }
+
     async with httpx.AsyncClient(timeout=10.0) as client:
-        flash_enabled, live_stream = await _upsert_node_heartbeat(
+        sync_state = await _upsert_node_heartbeat(
             client,
             node_id=node_id,
             latitude=12.8007,
@@ -764,11 +1040,11 @@ async def node_heartbeat(
         )
 
     return {
-        "ok": True,
+        **_to_sync_payload(sync_state),
         "node_id": node_id,
+        "status": "ONLINE",
         "wifi_rssi": wifi_rssi,
-        "flash_enabled": flash_enabled,
-        "live_stream": live_stream,
+        "last_seen": now_iso,
     }
 
 
@@ -781,12 +1057,12 @@ async def get_node_config(
     if not NODE_ID_PATTERN.match(node_id):
         raise HTTPException(status_code=400, detail="Invalid node_id format.")
     if not _supabase_configured():
-        return {"flash_enabled": False, "live_stream": False}
+        return {"node_id": node_id, **_to_sync_payload(_merge_sync_state(node_id, None))}
 
     async with httpx.AsyncClient(timeout=8.0) as client:
-        flash_enabled, live_stream = await _fetch_node_flags(client, node_id)
+        sync_state = await _fetch_node_sync_state(client, node_id)
 
-    return {"flash_enabled": flash_enabled, "live_stream": live_stream}
+    return {"node_id": node_id, **_to_sync_payload(sync_state)}
 
 
 @app.patch("/api/nodes/{node_id}/settings")
@@ -795,44 +1071,143 @@ async def update_node_settings(
     payload: Dict[str, Any] = Body(...),
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
 ) -> Dict[str, Any]:
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(status_code=401, detail="Authentication required.")
+    _require_admin_auth(authorization)
     if not NODE_ID_PATTERN.match(node_id):
         raise HTTPException(status_code=400, detail="Invalid node_id format.")
     if not _supabase_configured():
         raise HTTPException(status_code=503, detail="Supabase credentials are not configured.")
 
-    patch_body: Dict[str, Any] = {}
-    if "flash_enabled" in payload:
-        patch_body["flash_enabled"] = bool(payload["flash_enabled"])
-    if "live_stream_enabled" in payload:
-        patch_body["live_stream_enabled"] = bool(payload["live_stream_enabled"])
-    elif "live_stream" in payload:
-        patch_body["live_stream_enabled"] = bool(payload["live_stream"])
-
-    if not patch_body:
-        raise HTTPException(status_code=400, detail="Provide flash_enabled and/or live_stream_enabled.")
-
     async with httpx.AsyncClient(timeout=10.0) as client:
+        current = await _fetch_node_sync_state(client, node_id)
+        patch_body: Dict[str, Any] = {}
+
+        if "flash_enabled" in payload:
+            patch_body["flash_enabled"] = bool(payload["flash_enabled"])
+        if "live_stream_enabled" in payload:
+            patch_body["live_stream_enabled"] = bool(payload["live_stream_enabled"])
+        elif "live_stream" in payload:
+            patch_body["live_stream_enabled"] = bool(payload["live_stream"])
+        if "stream_profile" in payload:
+            patch_body["stream_profile"] = _normalize_stream_profile(payload["stream_profile"])
+        for bool_key in (
+            "override_enabled",
+            "override_green",
+            "override_white",
+            "override_red",
+            "override_buzzer",
+            "override_lcd_enabled",
+        ):
+            if bool_key in payload:
+                patch_body[bool_key] = bool(payload[bool_key])
+        if "override_lcd_line1" in payload:
+            patch_body["override_lcd_line1"] = _normalize_lcd_line(payload["override_lcd_line1"])
+        if "override_lcd_line2" in payload:
+            patch_body["override_lcd_line2"] = _normalize_lcd_line(payload["override_lcd_line2"])
+        if "lcd_scroll_speed_ms" in payload:
+            patch_body["lcd_scroll_speed_ms"] = _normalize_scroll_speed(payload["lcd_scroll_speed_ms"])
+
+        if "force_road_state" in payload:
+            forced = _normalize_road_state(payload["force_road_state"])
+            patch_body["road_state"] = forced
+            if forced == "SAFE":
+                patch_body["active_species"] = None
+            patch_body["state_command_seq"] = int(current["state_command_seq"]) + 1
+
+        if not patch_body:
+            raise HTTPException(status_code=400, detail="Provide at least one valid setting to update.")
+
+        next_state = _merge_sync_state(node_id, patch_body)
+
+        if patch_body.get("road_state") == "SAFE":
+            await client.patch(
+                f"{SUPABASE_URL}/rest/v1/alerts?node_id=eq.{node_id}&status=in.(ACTIVE,CAUTION)",
+                headers={**_supabase_headers(), "Prefer": "return=minimal"},
+                json={"status": "CLEARED", "caution_until": None},
+            )
+
         resp = await client.patch(
             f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}",
             headers={**_supabase_headers(), "Prefer": "return=representation"},
             json=patch_body,
         )
-        if resp.status_code not in (200, 204):
+        warning: Optional[str] = None
+        if _is_missing_node_col(resp):
+            sec9_body = {
+                k: v
+                for k, v in patch_body.items()
+                if k in ("flash_enabled", "live_stream_enabled")
+            }
+            if sec9_body:
+                await client.patch(
+                    f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}",
+                    headers={**_supabase_headers(), "Prefer": "return=minimal"},
+                    json=sec9_body,
+                )
+            warning = (
+                "Run Section 10 of supabase/schema.sql to persist overrides, marquee LCD, "
+                "road_state, and stream profile in Supabase."
+            )
+        elif resp.status_code not in (200, 204):
             raise HTTPException(
                 status_code=502,
                 detail=f"Failed to update node settings ({resp.status_code}): {resp.text[:200]}",
             )
-        rows = resp.json() if resp.text else []
-        row = rows[0] if isinstance(rows, list) and rows else patch_body
+        elif resp.status_code == 200 and resp.text:
+            rows = resp.json()
+            if isinstance(rows, list) and rows:
+                next_state = _merge_sync_state(node_id, rows[0])
+
+    sync_payload = _to_sync_payload(next_state)
+    result: Dict[str, Any] = {
+        **sync_payload,
+        "node_id": node_id,
+        "live_stream_enabled": sync_payload["live_stream"],
+    }
+    if warning:
+        result["warning"] = warning
+    return result
+
+
+@app.post("/api/nodes/{node_id}/admin-clear")
+async def admin_clear_node(
+    node_id: str,
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> Dict[str, Any]:
+    _require_admin_auth(authorization)
+    if not NODE_ID_PATTERN.match(node_id):
+        raise HTTPException(status_code=400, detail="Invalid node_id format.")
+    if not _supabase_configured():
+        raise HTTPException(status_code=503, detail="Supabase credentials are not configured.")
+
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        clear_resp = await client.patch(
+            f"{SUPABASE_URL}/rest/v1/alerts?node_id=eq.{node_id}&status=in.(ACTIVE,CAUTION)",
+            headers={**_supabase_headers(), "Prefer": "return=representation"},
+            json={"status": "CLEARED", "caution_until": None},
+        )
+        if _is_missing_lifecycle_col(clear_resp):
+            clear_resp = await client.patch(
+                f"{SUPABASE_URL}/rest/v1/alerts?node_id=eq.{node_id}&status=in.(ACTIVE,CAUTION)",
+                headers={**_supabase_headers(), "Prefer": "return=representation"},
+                json={"status": "CLEARED"},
+            )
+        if clear_resp.status_code not in (200, 204):
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to clear alerts ({clear_resp.status_code}): {clear_resp.text[:200]}",
+            )
+        cleared_rows = clear_resp.json() if clear_resp.text else []
+        if not isinstance(cleared_rows, list):
+            cleared_rows = []
+        sync_payload = await _sync_node_road_state(client, node_id, "SAFE", None)
 
     return {
-        "ok": True,
+        **sync_payload,
+        "cleared": True,
         "node_id": node_id,
-        "flash_enabled": bool(row.get("flash_enabled", False)),
-        "live_stream_enabled": bool(row.get("live_stream_enabled", False)),
-        "live_stream": bool(row.get("live_stream_enabled", False)),
+        "cleared_count": len(cleared_rows),
+        "state": "SAFE",
+        "alerts": cleared_rows,
     }
 
 
@@ -860,11 +1235,15 @@ async def upload_stream_frame(
     now_iso = datetime.now(timezone.utc).isoformat()
 
     if not _supabase_configured():
-        return {"ok": True, "flash_enabled": False, "live_stream": True}
+        return {
+            **_to_sync_payload(_merge_sync_state(node_id, {"live_stream_enabled": True})),
+            "node_id": node_id,
+            "updated_at": now_iso,
+        }
 
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.patch(
-            f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}",
+            f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}&select={NODE_SYNC_SELECT_FULL}",
             headers={**_supabase_headers(), "Prefer": "return=representation"},
             json={
                 "latest_frame_base64": frame_b64,
@@ -873,36 +1252,67 @@ async def upload_stream_frame(
                 "status": "ONLINE",
             },
         )
+        if _is_missing_node_col(resp):
+            resp = await client.patch(
+                f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}",
+                headers={**_supabase_headers(), "Prefer": "return=representation"},
+                json={"last_seen": now_iso, "status": "ONLINE"},
+            )
         rows = resp.json() if resp.status_code == 200 and resp.text else []
-        row = rows[0] if isinstance(rows, list) and rows else {}
+        row = rows[0] if isinstance(rows, list) and rows else None
+        sync_state = _merge_sync_state(node_id, row)
 
     return {
-        "ok": True,
-        "flash_enabled": bool(row.get("flash_enabled", False)),
-        "live_stream": bool(row.get("live_stream_enabled", False)),
+        **_to_sync_payload(sync_state),
+        "node_id": node_id,
+        "updated_at": now_iso,
     }
 
 
 @app.get("/api/nodes/{node_id}/stream-frame")
-async def get_stream_frame(node_id: str) -> Dict[str, Any]:
+async def get_stream_frame(
+    node_id: str,
+    response: Response,
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> Dict[str, Any]:
+    _verify_bearer_token(authorization)
     if not NODE_ID_PATTERN.match(node_id):
         raise HTTPException(status_code=400, detail="Invalid node_id format.")
+
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, proxy-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+
     if not _supabase_configured():
-        return {"live_stream": False, "image_base64": None, "updated_at": None}
+        return {"node_id": node_id, "live_stream": False, "image_base64": None, "updated_at": None}
 
     async with httpx.AsyncClient(timeout=8.0) as client:
         resp = await client.get(
-            f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}&select=live_stream_enabled,flash_enabled,latest_frame_base64,latest_frame_at&limit=1",
+            f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}&select=live_stream_enabled,flash_enabled,stream_profile,road_state,active_species,state_command_seq,latest_frame_base64,latest_frame_at,status,last_seen,wifi_rssi&limit=1",
             headers=_supabase_headers(),
         )
+        if _is_missing_node_col(resp):
+            resp = await client.get(
+                f"{SUPABASE_URL}/rest/v1/nodes?id=eq.{node_id}&select=live_stream_enabled,flash_enabled,latest_frame_base64,latest_frame_at,status,last_seen,wifi_rssi&limit=1",
+                headers=_supabase_headers(),
+            )
         rows = resp.json() if resp.status_code == 200 and resp.text else []
         row = rows[0] if isinstance(rows, list) and rows else {}
+        sync_state = _merge_sync_state(node_id, row)
 
     return {
-        "live_stream": bool(row.get("live_stream_enabled", False)),
-        "flash_enabled": bool(row.get("flash_enabled", False)),
+        "node_id": node_id,
+        "live_stream": sync_state["live_stream_enabled"],
+        "flash_enabled": sync_state["flash_enabled"],
+        "stream_profile": sync_state["stream_profile"],
+        "road_state": sync_state["road_state"],
+        "active_species": sync_state["active_species"],
+        "state_command_seq": sync_state["state_command_seq"],
         "image_base64": row.get("latest_frame_base64"),
         "updated_at": row.get("latest_frame_at"),
+        "status": row.get("status", "ONLINE"),
+        "last_seen": row.get("last_seen"),
+        "wifi_rssi": row.get("wifi_rssi", -60),
     }
 
 
@@ -922,11 +1332,7 @@ async def detect_wildlife(
 ) -> Dict[str, Any]:
     is_lab_request = (x_lab_mode or "").strip().lower() == "true"
     if is_lab_request:
-        if not authorization or not authorization.lower().startswith("bearer "):
-            raise HTTPException(
-                status_code=401,
-                detail="Unauthorized: Lab Mode requires an authenticated dashboard session.",
-            )
+        _verify_bearer_token(authorization)
     else:
         _require_node_key(x_node_key)
 
@@ -974,7 +1380,11 @@ async def detect_wildlife(
             status_code=422, detail=f"Failed to contact Gemini Vision API: {str(exc)}"
         ) from exc
 
-    effective_threshold = max(confidence_threshold, DEFAULT_CONFIDENCE_THRESHOLD) if not is_lab_request else confidence_threshold
+    effective_threshold = (
+        max(confidence_threshold, DEFAULT_CONFIDENCE_THRESHOLD)
+        if not is_lab_request
+        else confidence_threshold
+    )
     filtered_predictions = sorted(
         [p for p in raw_predictions if p["confidence"] >= effective_threshold],
         key=lambda item: item["confidence"],
@@ -1064,6 +1474,46 @@ async def detect_wildlife(
     }
 
 
+@app.patch("/api/alerts/{alert_id}/acknowledge")
+async def acknowledge_alert(
+    alert_id: str,
+    payload: Dict[str, Any] = Body(default={}),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> Dict[str, Any]:
+    _require_admin_auth(authorization)
+    if not re.match(r"^[a-zA-Z0-9_-]{8,64}$", alert_id):
+        raise HTTPException(status_code=400, detail="Invalid alert identifier.")
+    if not _supabase_configured():
+        raise HTTPException(status_code=503, detail="Supabase credentials are not configured.")
+
+    next_status = "RESOLVED" if payload.get("status") == "RESOLVED" else "CLEARED"
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        update_resp = await client.patch(
+            f"{SUPABASE_URL}/rest/v1/alerts?id=eq.{alert_id}",
+            headers={**_supabase_headers(), "Prefer": "return=representation"},
+            json={"status": next_status, "caution_until": None},
+        )
+        if _is_missing_lifecycle_col(update_resp):
+            update_resp = await client.patch(
+                f"{SUPABASE_URL}/rest/v1/alerts?id=eq.{alert_id}",
+                headers={**_supabase_headers(), "Prefer": "return=representation"},
+                json={"status": next_status},
+            )
+        if update_resp.status_code not in (200, 204):
+            raise HTTPException(status_code=502, detail="Failed to update alert status in Supabase.")
+        rows = update_resp.json() if update_resp.text else []
+        if not rows:
+            raise HTTPException(status_code=404, detail="Alert not found.")
+        updated_alert = rows[0]
+        sync = await _reevaluate_node_road_state(client, str(updated_alert.get("node_id") or ""))
+
+    return {
+        "alert": updated_alert,
+        "road_state": sync["road_state"],
+        "state_command_seq": sync["state_command_seq"],
+    }
+
+
 @app.post("/api/nodes/{node_id}/clear")
 async def clear_node_caution(
     node_id: str,
@@ -1103,8 +1553,10 @@ async def clear_node_caution(
         cleared_rows = clear_resp.json() if clear_resp.text else []
         if not isinstance(cleared_rows, list):
             cleared_rows = []
+        sync_payload = await _sync_node_road_state(client, node_id, "SAFE", None)
 
     return {
+        **sync_payload,
         "cleared": True,
         "node_id": node_id,
         "cleared_count": len(cleared_rows),
@@ -1114,7 +1566,11 @@ async def clear_node_caution(
 
 
 @app.delete("/api/alerts/{alert_id}")
-async def delete_alert(alert_id: str) -> Dict[str, Any]:
+async def delete_alert(
+    alert_id: str,
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> Dict[str, Any]:
+    _require_admin_auth(authorization)
     if not re.match(r"^[a-zA-Z0-9_-]{8,64}$", alert_id):
         raise HTTPException(status_code=400, detail="Invalid alert identifier.")
     if not _supabase_configured():
@@ -1122,13 +1578,14 @@ async def delete_alert(alert_id: str) -> Dict[str, Any]:
 
     async with httpx.AsyncClient(timeout=15.0) as client:
         existing_resp = await client.get(
-            f"{SUPABASE_URL}/rest/v1/alerts?id=eq.{alert_id}&select=id,image_url",
+            f"{SUPABASE_URL}/rest/v1/alerts?id=eq.{alert_id}&select=id,node_id,image_url",
             headers=_supabase_headers(),
         )
         rows = existing_resp.json() if existing_resp.status_code == 200 else []
         if not rows:
             raise HTTPException(status_code=404, detail="Alert not found.")
 
+        affected_node_id = str(rows[0].get("node_id") or "")
         storage_deleted = False
         image_url = str(rows[0].get("image_url") or "")
         prefix = f"{SUPABASE_URL}/storage/v1/object/public/{STORAGE_BUCKET}/"
@@ -1148,4 +1605,8 @@ async def delete_alert(alert_id: str) -> Dict[str, Any]:
         if del_row.status_code not in (200, 204):
             raise HTTPException(status_code=502, detail="Failed to delete alert from Supabase.")
 
+        if affected_node_id:
+            await _reevaluate_node_road_state(client, affected_node_id)
+
     return {"deleted": True, "id": alert_id, "storage_deleted": storage_deleted}
+

@@ -47,8 +47,31 @@ const API_BASE_URL = (process.env.EXPO_PUBLIC_API_BASE_URL || DEFAULT_API_BASE_U
 const SUPABASE_URL = (process.env.EXPO_PUBLIC_SUPABASE_URL || '').trim();
 const SUPABASE_ANON_KEY = (process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || '').trim();
 
+function isValidSupabaseUrl(rawUrl) {
+  if (!rawUrl || /your-|placeholder|example\.com|my_/i.test(rawUrl)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = (parsed.hostname || '').toLowerCase();
+    // Require genuine .supabase.co hostname (blocks typos like .supbase.co causing UnknownHostException)
+    return host.endsWith('.supabase.co') && host.length > '.supabase.co'.length;
+  } catch {
+    return false;
+  }
+}
+
+function isValidAnonKey(rawKey) {
+  return Boolean(
+    rawKey &&
+      rawKey.length > 20 &&
+      !/your-|placeholder|example/i.test(rawKey)
+  );
+}
+
 const supabase =
-  SUPABASE_URL && SUPABASE_ANON_KEY
+  isValidSupabaseUrl(SUPABASE_URL) && isValidAnonKey(SUPABASE_ANON_KEY)
     ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
         auth: { persistSession: false },
       })
@@ -114,6 +137,7 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [resolvingId, setResolvingId] = useState(null);
   const [deletingId, setDeletingId] = useState(null);
+  const [nodeActionId, setNodeActionId] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -336,7 +360,9 @@ export default function App() {
       if (supabase) {
         const { data, error } = await supabase
           .from('nodes')
-          .select('id, name, latitude, longitude, status, last_seen, wifi_rssi, flash_enabled, live_stream_enabled')
+          .select(
+            'id, name, latitude, longitude, status, last_seen, wifi_rssi, flash_enabled, live_stream_enabled, road_state, active_species, override_enabled, override_lcd_enabled'
+          )
           .order('id', { ascending: true });
         if (!error && Array.isArray(data)) {
           setNodes(data);
@@ -359,15 +385,18 @@ export default function App() {
           .order('created_at', { ascending: false })
           .limit(100);
 
-        if (error) throw error;
-        setAlerts(data || []);
-      } else if (API_BASE_URL) {
+        if (!error) {
+          setAlerts(data || []);
+          return;
+        }
+      }
+      if (API_BASE_URL) {
         const res = await fetch(`${API_BASE_URL}/api/alerts`);
         if (!res.ok) throw new Error('Unable to load alerts from WildGuard API.');
         const data = await res.json();
         setAlerts(Array.isArray(data.alerts) ? data.alerts : []);
       } else {
-        setErrorMsg('Configure EXPO_PUBLIC_SUPABASE_URL or EXPO_PUBLIC_API_BASE_URL.');
+        setErrorMsg('Configure EXPO_PUBLIC_API_BASE_URL or a valid EXPO_PUBLIC_SUPABASE_URL.');
       }
     } catch (err) {
       setErrorMsg(err.message || 'Failed to load wildlife alerts.');
@@ -513,13 +542,96 @@ export default function App() {
             item.id === alertId ? { ...item, status: 'CLEARED', caution_until: null } : item
           )
         );
+        await fetchNodes();
       } catch (err) {
         Alert.alert('Update Failed', err.message || 'Unable to update alert status.');
       } finally {
         setResolvingId(null);
       }
     },
-    [isAdmin, authToken, handleSignOut]
+    [isAdmin, authToken, fetchNodes, handleSignOut]
+  );
+
+  // Admin-only: Force clear all active/caution alerts for node + reset ESP32 road_state to SAFE
+  const handleAdminClearNode = useCallback(
+    async (nodeId) => {
+      if (!isAdmin || !authToken || !API_BASE_URL) return;
+      setNodeActionId(nodeId);
+      try {
+        const res = await fetch(
+          `${API_BASE_URL}/api/nodes/${encodeURIComponent(nodeId)}/admin-clear`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${authToken}` },
+          }
+        );
+        if (res.status === 401) {
+          handleSignOut();
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `Unable to clear ${nodeId}.`);
+        }
+        setAlerts((prev) =>
+          prev.map((item) =>
+            item.node_id === nodeId && (item.status === 'ACTIVE' || item.status === 'CAUTION')
+              ? { ...item, status: 'CLEARED', caution_until: null }
+              : item
+          )
+        );
+        await fetchNodes();
+        Alert.alert('Road Reset Safe', `${nodeId} cleared and roadside signal reset to SAFE.`);
+      } catch (err) {
+        Alert.alert('Reset Failed', err.message || 'Could not reset roadside node.');
+      } finally {
+        setNodeActionId(null);
+      }
+    },
+    [isAdmin, authToken, fetchNodes, handleSignOut]
+  );
+
+  // Admin-only: Return node LED/buzzer & LCD overrides back to Automatic road-safety mode
+  const handleReturnToAuto = useCallback(
+    async (nodeId) => {
+      if (!isAdmin || !authToken || !API_BASE_URL) return;
+      setNodeActionId(nodeId);
+      try {
+        const res = await fetch(
+          `${API_BASE_URL}/api/nodes/${encodeURIComponent(nodeId)}/settings`,
+          {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({
+              override_enabled: false,
+              override_green: false,
+              override_white: false,
+              override_red: false,
+              override_buzzer: false,
+              override_lcd_enabled: false,
+            }),
+          }
+        );
+        if (res.status === 401) {
+          handleSignOut();
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `Unable to reset ${nodeId} overrides.`);
+        }
+        await fetchNodes();
+        Alert.alert('Auto Mode Restored', `${nodeId} LEDs, buzzer, and LCD returned to Auto mode.`);
+      } catch (err) {
+        Alert.alert('Action Failed', err.message || 'Could not return node to auto mode.');
+      } finally {
+        setNodeActionId(null);
+      }
+    },
+    [isAdmin, authToken, fetchNodes, handleSignOut]
   );
 
   // Admin-only: Delete alert + stored Supabase Storage photo
@@ -553,6 +665,7 @@ export default function App() {
                   throw new Error(errData.error || 'Delete failed.');
                 }
                 setAlerts((prev) => prev.filter((a) => a.id !== item.id));
+                await fetchNodes();
               } catch (err) {
                 Alert.alert('Delete Failed', err.message || 'Could not delete alert.');
               } finally {
@@ -563,7 +676,7 @@ export default function App() {
         ]
       );
     },
-    [isAdmin, authToken, handleSignOut]
+    [isAdmin, authToken, fetchNodes, handleSignOut]
   );
 
   const visibleAlerts = useMemo(() => {
@@ -986,18 +1099,71 @@ export default function App() {
           {evaluatedNodes.map(({ node, offline }) => {
             const rssi = typeof node.wifi_rssi === 'number' ? node.wifi_rssi : -60;
             const nodeLabel = isVirtualNode(node) ? `${node.id} (Virtual)` : node.id;
+            const hasOverride = Boolean(node.override_enabled);
+            const hasCustomLcd = Boolean(node.override_lcd_enabled);
+            const hasOpenNodeAlert =
+              node.road_state === 'ALERT' ||
+              node.road_state === 'CAUTION' ||
+              alerts.some(
+                (a) =>
+                  a.node_id === node.id &&
+                  (a.status === 'ACTIVE' || a.status === 'CAUTION')
+              );
+            const isBusy = nodeActionId === node.id;
+
             return (
-              <Text
-                key={String(node.id)}
-                style={[
-                  styles.nodeHealthRowText,
-                  offline ? styles.nodeHealthRowOffline : styles.nodeHealthRowOnline,
-                ]}
-              >
-                {offline
-                  ? `${nodeLabel} · OFFLINE / CAUTION · Last heartbeat ${formatRelativeTime(node.last_seen, nowMs)}`
-                  : `${nodeLabel} · ONLINE · Wi-Fi ${rssi} dBm · ${formatRelativeTime(node.last_seen, nowMs)}`}
-              </Text>
+              <View key={String(node.id)} style={styles.nodeItemBlock}>
+                <Text
+                  style={[
+                    styles.nodeHealthRowText,
+                    offline ? styles.nodeHealthRowOffline : styles.nodeHealthRowOnline,
+                  ]}
+                >
+                  {offline
+                    ? `${nodeLabel} · OFFLINE / CAUTION · Last heartbeat ${formatRelativeTime(node.last_seen, nowMs)}`
+                    : `${nodeLabel} · ONLINE · Wi-Fi ${rssi} dBm · ${formatRelativeTime(node.last_seen, nowMs)}`}
+                </Text>
+
+                {(hasOverride || hasCustomLcd) ? (
+                  <View style={styles.nodeBadgeRow}>
+                    {hasOverride ? (
+                      <View style={styles.overrideBadge}>
+                        <Text style={styles.overrideBadgeText}>MANUAL OVERRIDE ACTIVE</Text>
+                      </View>
+                    ) : null}
+                    {hasCustomLcd ? (
+                      <View style={styles.lcdBadge}>
+                        <Text style={styles.lcdBadgeText}>CUSTOM LCD MESSAGE</Text>
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {isAdmin && API_BASE_URL && (hasOpenNodeAlert || hasOverride || hasCustomLcd) ? (
+                  <View style={styles.nodeAdminActionsRow}>
+                    {hasOpenNodeAlert ? (
+                      <TouchableOpacity
+                        style={styles.nodeSafeBtn}
+                        disabled={isBusy}
+                        onPress={() => handleAdminClearNode(node.id)}
+                      >
+                        <Text style={styles.nodeSafeBtnText}>
+                          {isBusy ? 'Resetting...' : 'Clear & Reset Road Safe'}
+                        </Text>
+                      </TouchableOpacity>
+                    ) : null}
+                    {(hasOverride || hasCustomLcd) ? (
+                      <TouchableOpacity
+                        style={styles.nodeAutoBtn}
+                        disabled={isBusy}
+                        onPress={() => handleReturnToAuto(node.id)}
+                      >
+                        <Text style={styles.nodeAutoBtnText}>Return to Auto</Text>
+                      </TouchableOpacity>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
             );
           })}
         </View>
@@ -1311,6 +1477,73 @@ const styles = StyleSheet.create({
   },
   nodeHealthRowOffline: {
     color: '#FDE68A',
+  },
+  nodeItemBlock: {
+    gap: 5,
+    marginTop: 4,
+  },
+  nodeBadgeRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  overrideBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 5,
+    borderWidth: 1,
+    borderColor: 'rgba(245, 158, 11, 0.5)',
+    backgroundColor: 'rgba(245, 158, 11, 0.16)',
+  },
+  overrideBadgeText: {
+    fontSize: 9,
+    fontWeight: '700',
+    color: '#FCD34D',
+    letterSpacing: 0.4,
+  },
+  lcdBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 5,
+    borderWidth: 1,
+    borderColor: 'rgba(56, 189, 248, 0.5)',
+    backgroundColor: 'rgba(56, 189, 248, 0.14)',
+  },
+  lcdBadgeText: {
+    fontSize: 9,
+    fontWeight: '700',
+    color: '#7DD3FC',
+    letterSpacing: 0.4,
+  },
+  nodeAdminActionsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 2,
+  },
+  nodeSafeBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 7,
+    backgroundColor: '#059669',
+  },
+  nodeSafeBtnText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  nodeAutoBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 7,
+    borderWidth: 1,
+    borderColor: '#475569',
+    backgroundColor: '#0F172A',
+  },
+  nodeAutoBtnText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#E2E8F0',
   },
   driverBanner: {
     marginHorizontal: 18,
